@@ -540,9 +540,18 @@ class TrainStudio:
         with self.lock:
             manifest = load_json(self.manifest_path, {"sources": [], "candidates": []})
             old = [c for c in manifest.get("candidates", []) if c.get("source_id") == source_id and c.get("audio_peak_ms") is not None]
-            by_id = {c["candidate_id"]: c for c in old}
-            by_id.update({c["candidate_id"]: c for c in generated})
-            manifest["candidates"] = [c for c in manifest.get("candidates", []) if c.get("candidate_id") not in by_id] + list(by_id.values())
+            labels = load_json(self.labels_path, {})
+            annotated = [c for c in old if (labels.get(c["candidate_id"]) or {}).get("label")]
+            # Empty scans do not erase prior review work; successful scans replace unreviewed hits.
+            if generated:
+                kept_audio = list(annotated)
+                for candidate in generated:
+                    if any(abs(float(candidate["audio_peak_ms"]) - float(saved["audio_peak_ms"])) < 4400
+                           for saved in kept_audio):
+                        continue
+                    kept_audio.append(candidate)
+                old_ids = {c["candidate_id"] for c in old}
+                manifest["candidates"] = [c for c in manifest.get("candidates", []) if c.get("candidate_id") not in old_ids] + kept_audio
             manifest["candidate_count"] = len(manifest["candidates"])
             save_json(self.manifest_path, manifest)
         return self.snapshot()

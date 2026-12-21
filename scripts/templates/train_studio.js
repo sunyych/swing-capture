@@ -10,6 +10,8 @@ const state = {
   dragStartX: null,
   candidateFilter: "all",
   audioScanStatus: "",
+  requestedSourceId: new URLSearchParams(window.location.search).get("source"),
+  requestedFilter: new URLSearchParams(window.location.search).get("filter"),
 };
 
 const els = {
@@ -87,7 +89,11 @@ function render() {
   if (!data) return;
   const videos = data.library.videos || [];
   if (!state.sourceId && videos.length) {
-    state.sourceId = videos[0].source_id;
+    state.sourceId = videos.some((item) => item.source_id === state.requestedSourceId)
+      ? state.requestedSourceId
+      : videos[0].source_id;
+    state.candidateFilter = state.requestedFilter === "audio" ? "audio" : "all";
+    document.querySelectorAll(".candidate-filters [data-filter]").forEach((item) => item.classList.toggle("active", item.dataset.filter === state.candidateFilter));
   }
   const video = currentVideo();
   els.libraryHint.textContent = data.library.video_dir_exists
@@ -178,8 +184,15 @@ function renderRanges() {
 function renderTimeline() {
   const duration = (els.player.duration || 0) * 1000;
   const blocks = [];
-  for (const item of currentCandidates()) {
-    blocks.push(blockHtml(item.window_start_ms, item.window_end_ms, duration, "candidate"));
+  for (const item of visibleCandidates()) {
+    if (state.candidateFilter === "audio" && Number.isFinite(item.audio_peak_ms)) {
+      if (duration > 0) {
+        const left = Math.max(0, Math.min(100, (item.audio_peak_ms / duration) * 100));
+        blocks.push(`<div class="block audio-peak" style="left:${left}%;width:1px;height:42px;top:0;background:#fbbf24"></div>`);
+      }
+    } else {
+      blocks.push(blockHtml(item.window_start_ms, item.window_end_ms, duration, "candidate"));
+    }
   }
   for (const item of currentRanges()) {
     blocks.push(blockHtml(item.start_ms, item.end_ms, duration, "swing"));

@@ -129,7 +129,7 @@ def build_audio_candidates(*, review_dir: Path, source_id: str, source_name: str
                            pre_roll_ms: int = 2200, post_roll_ms: int = 2200,
                            threshold: float = 6.0) -> List[dict]:
     """Generate optional impact prescreen windows; never alters pose candidates/labels."""
-    peaks = detect_audio_impacts(Path(source_video), threshold=threshold)
+    peaks = detect_audio_impacts(Path(source_video), threshold=threshold, cooldown_ms=4400)
     if not peaks:
         return []
     rows = read_csv(features_csv) if Path(features_csv).exists() else []
@@ -139,12 +139,7 @@ def build_audio_candidates(*, review_dir: Path, source_id: str, source_name: str
     times = [float(r['timestamp_ms']) for r in rows]
     for peak in peaks:
         peak_ms = float(peak['timestamp_ms'])
-        # Merge nearby pose hits into one broad audio window while retaining the impact timestamp.
-        left = bisect.bisect_left(times, peak_ms - 350)
-        right = bisect.bisect_right(times, peak_ms + 350)
-        nearby = times[left:right]
-        anchor = min(nearby, key=lambda t: abs(t-peak_ms)) if nearby else peak_ms
-        start_ms, end_ms = max(0.0, anchor-pre_roll_ms), anchor+post_roll_ms
+        start_ms, end_ms = max(0.0, peak_ms-pre_roll_ms), peak_ms+post_roll_ms
         token = f"{int(round(peak_ms)):09d}"
         candidate_id = f"{source_id}_audio_{token}"
         candidate_dir = review_dir / 'candidates' / source_id / candidate_id
@@ -155,7 +150,7 @@ def build_audio_candidates(*, review_dir: Path, source_id: str, source_name: str
         write_csv(csv_path, score_rows(rows[left:right]))
         result.append({'candidate_id': candidate_id, 'source_id': source_id,
                        'source_name': source_name, 'source_video': str(source_video),
-                       'source_candidate_index': len(result)+1, 'peak_timestamp_ms': anchor,
+                       'source_candidate_index': len(result)+1, 'peak_timestamp_ms': peak_ms,
                        'audio_peak_ms': peak_ms, 'window_start_ms': start_ms,
                        'window_end_ms': end_ms, 'peak_score': float(peak['impact_score']),
                        'csv_rel_path': csv_path.relative_to(review_dir).as_posix(),

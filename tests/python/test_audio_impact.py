@@ -32,6 +32,24 @@ class AudioImpactFallbackTest(unittest.TestCase):
                 self.assertIn('aresample=async=1:first_pts=0', run.call_args.args[0])
                 self.assertEqual(detect_audio_impacts(video, sample_rate=rate, threshold=1e9), [])
 
+    def test_default_cooldown_keeps_one_echo_and_distinct_hits(self):
+        with tempfile.TemporaryDirectory() as raw:
+            video = Path(raw) / 'clip.mp4'
+            video.touch()
+            rate = 8000
+            pcm = array.array('h', [0] * (rate * 13))
+            # Echo pair 300 ms apart, then a distinct hit 6 seconds later.
+            for second, amplitude in [(1.0, 9000), (1.3, 18000), (7.5, 13000)]:
+                start = int(second * rate)
+                pcm[start:start + 100] = array.array('h', [amplitude] * 100)
+            result = type('Result', (), {'stdout': pcm.tobytes()})()
+            with patch('audio_impact.shutil.which', return_value='ffmpeg'), patch(
+                'audio_impact.subprocess.run', return_value=result
+            ):
+                hits = detect_audio_impacts(video, sample_rate=rate)
+            self.assertEqual(len(hits), 2)
+            self.assertGreater(hits[1]['timestamp_ms'] - hits[0]['timestamp_ms'], 4400)
+
 
 if __name__ == '__main__':
     unittest.main()

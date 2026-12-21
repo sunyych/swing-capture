@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 def detect_audio_impacts(
-    video: Path, *, threshold: float = 6.0, cooldown_ms: int = 900,
+    video: Path, *, threshold: float = 6.0, cooldown_ms: int = 4400,
     sample_rate: int = 8000,
 ) -> list[dict]:
     """Return coarse impact peak times using robust short-term RMS/MAD scores.
