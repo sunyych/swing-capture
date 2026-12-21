@@ -7,6 +7,13 @@
     <link rel="stylesheet" href="/train_studio.css" />
   </head>
   <body>
+    <nav class="review-bar" aria-label="候选标注">
+      <strong>当前候选标注</strong>
+      <button data-label="baseball_swing" type="button">Swing (D)</button>
+      <button data-label="other" type="button">Other (A)</button>
+      <button data-label="not_complete" type="button">Not Complete (N)</button>
+      <button data-label="skip" type="button">Skip (S)</button>
+    </nav>
     <header class="topbar">
       <div>
         <div class="eyebrow">SwingCapture</div>
@@ -58,13 +65,14 @@
       </section>
       <aside class="panel candidates">
         <h2>候选挥棒</h2>
-        <p class="hint">自动找出的多次挥棒。每段单独标 Swing、Other 或 Skip。</p>
-        <div id="candidateList" class="candidate-list"></div>
-        <div class="label-actions">
-          <button data-label="baseball_swing" type="button">Swing (D)</button>
-          <button data-label="other" type="button">Other (A)</button>
-          <button data-label="skip" type="button">Skip (S)</button>
+        <p class="hint">自动找出的多次挥棒。Not Complete 会单独保存，并按负样本计入 Other。</p>
+        <button id="audioScanBtn" type="button">扫描此视频音频候选</button>
+        <div class="candidate-filters" aria-label="候选类型筛选">
+          <button type="button" data-filter="all" class="active">全部</button>
+          <button type="button" data-filter="audio">仅音频候选</button>
         </div>
+        <p id="audioScanStatus" class="hint" aria-live="polite"></p>
+        <div id="candidateList" class="candidate-list"></div>
         <h2>训练日志</h2>
         <pre id="trainLogs" class="logs">还没有训练任务。</pre>
         <div id="backupBox" class="backup-box"></div>

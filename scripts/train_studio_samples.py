@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import csv
 import math
+import bisect
 import shutil
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from prepare_swing_review import detect_peaks, read_csv, score_rows, write_csv
 from train_swing_csv_classifier import extract_window_features
+from audio_impact import detect_audio_impacts
 
 
 POSITIVE_LABEL = "baseball_swing"
@@ -122,6 +124,45 @@ def build_pose_candidates(
     return candidates
 
 
+def build_audio_candidates(*, review_dir: Path, source_id: str, source_name: str,
+                           source_video: Path, features_csv: Path,
+                           pre_roll_ms: int = 2200, post_roll_ms: int = 2200,
+                           threshold: float = 6.0) -> List[dict]:
+    """Generate optional impact prescreen windows; never alters pose candidates/labels."""
+    peaks = detect_audio_impacts(Path(source_video), threshold=threshold)
+    if not peaks:
+        return []
+    rows = read_csv(features_csv) if Path(features_csv).exists() else []
+    if not rows:
+        return []
+    result = []
+    times = [float(r['timestamp_ms']) for r in rows]
+    for peak in peaks:
+        peak_ms = float(peak['timestamp_ms'])
+        # Merge nearby pose hits into one broad audio window while retaining the impact timestamp.
+        left = bisect.bisect_left(times, peak_ms - 350)
+        right = bisect.bisect_right(times, peak_ms + 350)
+        nearby = times[left:right]
+        anchor = min(nearby, key=lambda t: abs(t-peak_ms)) if nearby else peak_ms
+        start_ms, end_ms = max(0.0, anchor-pre_roll_ms), anchor+post_roll_ms
+        token = f"{int(round(peak_ms)):09d}"
+        candidate_id = f"{source_id}_audio_{token}"
+        candidate_dir = review_dir / 'candidates' / source_id / candidate_id
+        candidate_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = candidate_dir / f"{candidate_id}.csv"
+        left = bisect.bisect_left(times, start_ms)
+        right = bisect.bisect_right(times, end_ms)
+        write_csv(csv_path, score_rows(rows[left:right]))
+        result.append({'candidate_id': candidate_id, 'source_id': source_id,
+                       'source_name': source_name, 'source_video': str(source_video),
+                       'source_candidate_index': len(result)+1, 'peak_timestamp_ms': anchor,
+                       'audio_peak_ms': peak_ms, 'window_start_ms': start_ms,
+                       'window_end_ms': end_ms, 'peak_score': float(peak['impact_score']),
+                       'csv_rel_path': csv_path.relative_to(review_dir).as_posix(),
+                       'has_pose_features': True, 'candidate_kind': 'pose_candidate'})
+    return result
+
+
 def apply_timeline_overlap_prelabels(
     candidates: Sequence[dict],
     labels: Dict[str, dict],
@@ -133,6 +174,9 @@ def apply_timeline_overlap_prelabels(
             continue
         candidate_id = candidate["candidate_id"]
         existing = updated.get(candidate_id) or {}
+        # Human decisions (including "other" and "skip") are authoritative.
+        if existing.get("labelSource") == "human_review":
+            continue
         if existing.get("label") and existing.get("labelSource") not in {None, "", "timeline_overlap"}:
             continue
         source_ranges = ranges_by_source.get(candidate["source_id"], [])
@@ -294,6 +338,8 @@ def collect_training_samples(
         label = label_info.get("label")
         if label in {None, "", SKIP_LABEL}:
             continue
+        if label == "not_complete":
+            label = NEGATIVE_LABEL
         rows = load_candidate_rows(review_dir, candidate)
         if not rows:
             continue

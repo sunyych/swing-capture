@@ -19,6 +19,7 @@ from train_studio_samples import (  # noqa: E402
     train_gate,
     write_back_assets,
 )
+from serve_train_studio import TrainStudio  # noqa: E402
 
 
 FEATURE_HEADER = (
@@ -180,6 +181,47 @@ class TrainStudioSampleTests(unittest.TestCase):
                 labels={candidates[0]["candidate_id"]: {"label": "other"}},
             )
             self.assertEqual(summary["sample_count"], 1)
+
+    def test_not_complete_counts_as_other_training_sample(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            features = root / "clip.features.csv"
+            write_features(features, rows=50)
+            candidates = build_pose_candidates(
+                review_dir=root / "review", source_id="clip", source_name="clip.mp4",
+                source_video=root / "clip.mp4", features_csv=features,
+            )
+            candidate = candidates[0]
+            summary = collect_training_samples(
+                review_dir=root / "review", candidates=[candidate],
+                labels={candidate["candidate_id"]: {"label": "not_complete"}},
+            )
+            self.assertEqual(summary["negative_count"], 1)
+            self.assertEqual(summary["samples"][0]["label"], "other")
+
+    def test_not_complete_persists_raw_and_exports_as_other(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            studio = TrainStudio(project_root=root, video_dir=root / "videos", pose_python=None, tf_python=None)
+            try:
+                studio.save_label("candidate_1", "not_complete")
+                self.assertEqual(
+                    __import__("json").loads(studio.labels_path.read_text(encoding="utf-8"))["candidate_1"]["label"],
+                    "not_complete",
+                )
+                studio.manifest_path.write_text(
+                    __import__("json").dumps({"sources": [], "candidates": []}), encoding="utf-8"
+                )
+                studio._training_manifest_locked(
+                    {"candidate_1": {"label": "not_complete", "labelSource": "human_review"}},
+                    {"ranges": {}, "timeline_complete": {}},
+                )
+                exported = __import__("json").loads(
+                    (studio.review_dir / "train_labels.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(exported["candidate_1"]["label"], "other")
+            finally:
+                studio.extract_stop.set()
 
     def test_long_video_keeps_more_than_one_swing_candidate(self) -> None:
         self.assertEqual(candidate_limit_for_duration_ms(4_000), 24)

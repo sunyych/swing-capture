@@ -34,6 +34,7 @@ from train_studio_samples import (
     apply_timeline_overlap_prelabels,
     backup_assets,
     build_pose_candidates,
+    build_audio_candidates,
     collect_training_samples,
     list_backups,
     materialize_timeline_candidates,
@@ -267,7 +268,7 @@ class TrainStudio:
         return self.snapshot()
 
     def save_label(self, candidate_id: str, label: str) -> dict:
-        if label not in {POSITIVE_LABEL, NEGATIVE_LABEL, "skip", ""}:
+        if label not in {POSITIVE_LABEL, NEGATIVE_LABEL, "not_complete", "skip", ""}:
             raise ValueError(f"Unsupported label: {label}")
         with self.lock:
             labels = load_json(self.labels_path, {})
@@ -488,6 +489,10 @@ class TrainStudio:
             features_csv=features_csv,
             max_candidates=None,
         )
+        audio_candidates = build_audio_candidates(
+            review_dir=self.review_dir, source_id=source_id, source_name=video["name"],
+            source_video=Path(video["path"]), features_csv=features_csv,
+        )
         manifest = load_json(
             self.manifest_path,
             {
@@ -512,6 +517,7 @@ class TrainStudio:
             if item.get("source_id") != source_id or item.get("candidate_kind") == "timeline_swing"
         ]
         kept.extend(candidates)
+        kept.extend(audio_candidates)
         manifest["sources"] = sources
         manifest["candidates"] = [
             item for item in kept if item.get("candidate_kind") != "timeline_swing"
@@ -519,6 +525,27 @@ class TrainStudio:
         manifest["candidate_count"] = len(manifest["candidates"])
         manifest["source_count"] = len(sources)
         save_json(self.manifest_path, manifest)
+
+    def scan_audio(self, source_id: str) -> dict:
+        with self.lock:
+            manifest = load_json(self.manifest_path, {"sources": [], "candidates": []})
+            source = next((s for s in manifest.get("sources", []) if s.get("source_id") == source_id), None)
+            if not source or not Path(source.get("path", "")).is_file():
+                raise ValueError("Source video is not ready")
+            source = dict(source)
+        # ffmpeg can take minutes on long recordings; do not block studio state/label operations.
+        generated = build_audio_candidates(review_dir=self.review_dir, source_id=source_id,
+            source_name=source.get("name", source_id), source_video=Path(source["path"]),
+            features_csv=self.pose_dir / f"{source_id}.features.csv")
+        with self.lock:
+            manifest = load_json(self.manifest_path, {"sources": [], "candidates": []})
+            old = [c for c in manifest.get("candidates", []) if c.get("source_id") == source_id and c.get("audio_peak_ms") is not None]
+            by_id = {c["candidate_id"]: c for c in old}
+            by_id.update({c["candidate_id"]: c for c in generated})
+            manifest["candidates"] = [c for c in manifest.get("candidates", []) if c.get("candidate_id") not in by_id] + list(by_id.values())
+            manifest["candidate_count"] = len(manifest["candidates"])
+            save_json(self.manifest_path, manifest)
+        return self.snapshot()
 
     def _effective_labels_locked(self) -> dict:
         labels = load_json(self.labels_path, {})
@@ -568,7 +595,12 @@ class TrainStudio:
         training_manifest["candidates"] = [*pose_candidates, *timeline_candidates]
         training_manifest["candidate_count"] = len(training_manifest["candidates"])
         save_json(self.review_dir / "train_manifest.json", training_manifest)
-        save_json(self.review_dir / "train_labels.json", labels)
+        export_labels = {
+            candidate_id: {**info, "label": NEGATIVE_LABEL}
+            if info.get("label") == "not_complete" else info
+            for candidate_id, info in labels.items()
+        }
+        save_json(self.review_dir / "train_labels.json", export_labels)
         return training_manifest
 
     def _run_train_job(self, job: dict) -> None:
@@ -684,6 +716,14 @@ def create_app(studio: TrainStudio):
     def refresh():
         studio.refresh_library()
         return jsonify(studio.snapshot())
+
+    @app.post("/api/audio")
+    def audio_scan():
+        payload = request.get_json(silent=True) or {}
+        try:
+            return jsonify(studio.scan_audio(payload["source_id"]))
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"error": str(exc)}), 400
 
     @app.post("/api/import")
     def import_videos():

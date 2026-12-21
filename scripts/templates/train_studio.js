@@ -8,6 +8,8 @@ const state = {
   poseLoading: null,
   markStartMs: null,
   dragStartX: null,
+  candidateFilter: "all",
+  audioScanStatus: "",
 };
 
 const els = {
@@ -29,6 +31,7 @@ const els = {
   backupBox: document.getElementById("backupBox"),
   markHint: document.getElementById("markHint"),
   swingCount: document.getElementById("swingCount"),
+  audioScanStatus: document.getElementById("audioScanStatus"),
 };
 
 const CONNECTIONS = [
@@ -66,6 +69,13 @@ function currentCandidates() {
   return (state.data?.manifest?.candidates || []).filter(
     (item) => item.source_id === state.sourceId && item.candidate_kind === "pose_candidate",
   );
+}
+
+function visibleCandidates() {
+  const candidates = currentCandidates();
+  return state.candidateFilter === "audio"
+    ? candidates.filter((item) => Number.isFinite(item.audio_peak_ms))
+    : candidates;
 }
 
 function currentRanges() {
@@ -139,18 +149,22 @@ function statusText(item) {
 
 function renderCandidates() {
   const labels = state.data.labels || {};
-  const candidates = currentCandidates();
+  const candidates = visibleCandidates();
   if (!state.candidateId && candidates.length) state.candidateId = candidates[0].candidate_id;
+  document.querySelectorAll(".review-bar [data-label]").forEach((button) => { button.disabled = !candidates.some((item) => item.candidate_id === state.candidateId); });
+  els.audioScanStatus.textContent = state.audioScanStatus || (state.candidateFilter === "audio" && !candidates.length ? "没有音频候选，请扫描有声原视频或切换到全部。" : "");
   els.candidateList.innerHTML = candidates.map((item) => {
     const label = labels[item.candidate_id]?.label || "未标注";
+    const audio = Number.isFinite(item.audio_peak_ms);
     return `
-      <div class="candidate-item ${item.candidate_id === state.candidateId ? "active" : ""}" data-candidate="${item.candidate_id}">
+      <div class="candidate-item ${audio ? "audio-candidate" : ""} ${item.candidate_id === state.candidateId ? "active" : ""}" data-candidate="${item.candidate_id}">
         <div class="name">第 ${Number(item.source_candidate_index) || "?"} 次</div>
         <div class="meta">${Math.round(item.window_start_ms)} - ${Math.round(item.window_end_ms)} ms</div>
+        ${audio ? `<span class="badge audio">音频候选 · 峰值 ${Math.round(item.audio_peak_ms)} ms</span>` : ""}
         <span class="badge">${label}</span>
       </div>
     `;
-  }).join("") || `<div class="hint">这段视频还没有候选。等骨架提取完成后会出现。</div>`;
+  }).join("") || (state.candidateFilter === "audio" ? `<div class="hint">没有音频候选，请扫描有声原视频或切换到全部。</div>` : `<div class="hint">这段视频还没有候选。等骨架提取完成后会出现。</div>`);
 }
 
 function renderRanges() {
@@ -324,13 +338,13 @@ async function refresh() {
 }
 
 async function labelCurrent(label) {
-  if (!state.candidateId) return;
+  const candidates = visibleCandidates();
+  if (!candidates.some((item) => item.candidate_id === state.candidateId)) return;
   state.data = await api("/api/labels", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ candidate_id: state.candidateId, label }),
   });
-  const candidates = currentCandidates();
   const index = candidates.findIndex((item) => item.candidate_id === state.candidateId);
   if (index >= 0 && index < candidates.length - 1) {
     state.candidateId = candidates[index + 1].candidate_id;
@@ -368,6 +382,30 @@ document.getElementById("trainBtn").onclick = async () => {
     showBanner(error.message);
   }
 };
+document.getElementById("audioScanBtn").onclick = async () => {
+  if (!state.sourceId) return;
+  const sourceId = state.sourceId;
+  const button = document.getElementById("audioScanBtn");
+  button.disabled = true;
+  button.textContent = "正在扫描音频…";
+  try {
+    const result = await api("/api/audio", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: sourceId }) });
+    if (state.sourceId !== sourceId) return;
+    state.data = result;
+    const audioCandidates = currentCandidates().filter((item) => Number.isFinite(item.audio_peak_ms));
+    state.audioScanStatus = audioCandidates.length ? `音频扫描完成：找到 ${audioCandidates.length} 个音频候选。` : "没有检测到音频峰值；请确认原视频有音轨且声音不太轻。";
+    if (audioCandidates.length) {
+      state.candidateFilter = "audio";
+      state.candidateId = audioCandidates[0].candidate_id;
+      document.querySelectorAll(".candidate-filters [data-filter]").forEach((item) => item.classList.toggle("active", item.dataset.filter === "audio"));
+    } else {
+      state.candidateFilter = "all";
+      document.querySelectorAll(".candidate-filters [data-filter]").forEach((item) => item.classList.toggle("active", item.dataset.filter === "all"));
+    }
+    render();
+  } catch (error) { if (state.sourceId === sourceId) { state.audioScanStatus = `音频扫描失败：${error.message}`; renderCandidates(); } }
+  finally { button.disabled = false; button.textContent = "扫描此视频音频候选"; }
+};
 document.getElementById("markStartBtn").onclick = () => {
   state.markStartMs = els.player.currentTime * 1000;
   els.markHint.textContent = `已标记开始 ${Math.round(state.markStartMs)} ms，请再标记结束。`;
@@ -402,6 +440,7 @@ els.videoList.onclick = async (event) => {
   const item = event.target.closest("[data-source]");
   if (!item) return;
   state.sourceId = item.dataset.source;
+  state.audioScanStatus = "";
   state.candidateId = null;
   state.rangeId = null;
   const video = currentVideo();
@@ -426,9 +465,17 @@ els.rangeList.onclick = (event) => {
   if (range) els.player.currentTime = range.start_ms / 1000;
   render();
 };
-document.querySelector(".label-actions").onclick = (event) => {
+document.querySelector(".review-bar").onclick = (event) => {
   const button = event.target.closest("[data-label]");
   if (button) labelCurrent(button.dataset.label);
+};
+document.querySelector(".candidate-filters").onclick = (event) => {
+  const button = event.target.closest("[data-filter]");
+  if (!button) return;
+  state.candidateFilter = button.dataset.filter;
+  document.querySelectorAll(".candidate-filters [data-filter]").forEach((item) => item.classList.toggle("active", item === button));
+  if (!visibleCandidates().some((item) => item.candidate_id === state.candidateId)) state.candidateId = visibleCandidates()[0]?.candidate_id || null;
+  renderCandidates();
 };
 els.backupBox.onclick = async (event) => {
   const button = event.target.closest("[data-backup]");
@@ -459,12 +506,13 @@ els.timeline.onmouseup = async (event) => {
 window.addEventListener("keydown", (event) => {
   if (["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
   const videos = state.data?.library?.videos || [];
-  const candidates = currentCandidates();
+  const candidates = visibleCandidates();
   const videoIndex = videos.findIndex((item) => item.source_id === state.sourceId);
   const candidateIndex = candidates.findIndex((item) => item.candidate_id === state.candidateId);
   if (event.key === "d" || event.key === "D") labelCurrent("baseball_swing");
   if (event.key === "a" || event.key === "A") labelCurrent("other");
   if (event.key === "s" || event.key === "S") labelCurrent("skip");
+  if (event.key === "n" || event.key === "N") labelCurrent("not_complete");
   if (event.key === "ArrowRight" && candidateIndex < candidates.length - 1) {
     state.candidateId = candidates[candidateIndex + 1].candidate_id;
     render();
