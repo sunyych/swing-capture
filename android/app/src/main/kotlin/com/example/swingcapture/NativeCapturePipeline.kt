@@ -184,12 +184,24 @@ class NativeCapturePipeline(
             .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
             .build(),
     )
-    private val poseFrameIntervalMs = 50L
-    private val maxPreviewPoseBitmapWidth = 640
-    private val maxHighSpeedPreviewPoseBitmapWidth = 384
-    private val highSpeedPoseSamplingRunnable = Runnable {
-        sampleHighSpeedPreviewPoseFrame()
-        scheduleHighSpeedPoseSamplingIfNeeded()
+    private val legacyAnalysisIntervalMs = 50L
+    private val previewSampler = PreviewPoseSampler()
+    private val visits = RoomIdentity(activity)
+
+    fun attachRoom(channel: MethodChannel) {
+        visits.channel = channel
+        channel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "configure" -> {
+                    androidHighSpeedCaptureEngine.roomMode = call.argument<Boolean>("active") == true
+                    visits.configure(call.argument<Boolean>("front")==true, call.argument<Boolean>("faces")==true)
+                    result.success(null)
+                }
+                "erase" -> visits.erase(result)
+                "saveRoomClip" -> androidHighSpeedCaptureEngine.handleMethodCall(call,result)
+                else -> result.notImplemented()
+            }
+        }
     }
     private val androidHighSpeedCaptureEngine = AndroidHighSpeedCaptureEngine(activity)
 
@@ -296,7 +308,6 @@ class NativeCapturePipeline(
                     "startPreview" -> previewRequested = true
                     "stopPreview" -> previewRequested = false
                 }
-                scheduleHighSpeedPoseSamplingIfNeeded()
                 return
             }
         }
@@ -316,12 +327,11 @@ class NativeCapturePipeline(
             }
             "startDetection" -> {
                 detectionEnabled = true
-                scheduleHighSpeedPoseSamplingIfNeeded()
                 result.success(null)
             }
             "stopDetection" -> {
                 detectionEnabled = false
-                mainHandler.removeCallbacks(highSpeedPoseSamplingRunnable)
+                previewSampler.clear()
                 result.success(null)
             }
             "startBuffering" -> {
@@ -759,7 +769,6 @@ class NativeCapturePipeline(
                     height: Int,
                 ) {
                     androidHighSpeedCaptureEngine.onPreviewSurfaceAvailable(surface)
-                    scheduleHighSpeedPoseSamplingIfNeeded()
                 }
 
                 override fun onSurfaceTextureSizeChanged(
@@ -779,16 +788,23 @@ class NativeCapturePipeline(
                     return true
                 }
 
+                private val clock = PreviewFrameClock()
+
                 override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) {
                     if (previewView !== this@apply) {
                         return
                     }
-                    if (lastRenderedPreviewTexture === surface) {
-                        return
+                    if (lastRenderedPreviewTexture !== surface) {
+                        clock.reset()
+                        lastRenderedPreviewTexture = surface
+                        androidHighSpeedCaptureEngine.onPreviewFrameAvailable(surface)
                     }
-                    lastRenderedPreviewTexture = surface
-                    androidHighSpeedCaptureEngine.onPreviewFrameAvailable(surface)
-                    scheduleHighSpeedPoseSamplingIfNeeded()
+                    if (detectionEnabled) {
+                        val frameTime = clock.accept(surface.timestamp, System.currentTimeMillis()) ?: return
+                        previewSampler.offer {
+                            sampleHighSpeedPreviewPoseFrame(surface, frameTime)
+                        }
+                    }
                 }
             }
         }
@@ -814,12 +830,13 @@ class NativeCapturePipeline(
         previewRequested = false
         detectionEnabled = false
         isProcessingPose = false
-        mainHandler.removeCallbacks(highSpeedPoseSamplingRunnable)
+        previewSampler.clear()
         eventSink = null
         previewView = null
         lastRenderedPreviewTexture = null
         camera?.cameraInfo?.zoomState?.removeObserver(zoomObserver)
         cameraProvider?.unbindAll()
+        visits.close()
         poseDetector.close()
         analysisExecutor.shutdown()
         mergeExecutor.shutdown()
@@ -834,7 +851,7 @@ class NativeCapturePipeline(
         previewRequested = false
         lastRenderedPreviewTexture = null
         stopBuffering(discardSegments = true)
-        mainHandler.removeCallbacks(highSpeedPoseSamplingRunnable)
+        previewSampler.clear()
         camera?.cameraInfo?.zoomState?.removeObserver(zoomObserver)
         cameraProvider?.unbindAll()
         previewUseCase = null
@@ -1758,7 +1775,6 @@ class NativeCapturePipeline(
                             currentSegmentStartEpochMs = System.currentTimeMillis()
                             highSpeedSegmentStarting = false
                             currentHighSpeedSegmentActive = true
-                            scheduleHighSpeedPoseSamplingIfNeeded()
 
                             if (highSpeedStopRequestedWhileStarting) {
                                 val restart = currentSegmentRestartAfterFinalize
@@ -1872,7 +1888,6 @@ class NativeCapturePipeline(
                             currentSegmentStartEpochMs = System.currentTimeMillis()
                             highSpeedSegmentStarting = false
                             currentHighSpeedSegmentActive = true
-                            scheduleHighSpeedPoseSamplingIfNeeded()
 
                             if (highSpeedStopRequestedWhileStarting) {
                                 val restart = currentSegmentRestartAfterFinalize
@@ -2098,7 +2113,7 @@ class NativeCapturePipeline(
         currentHighSpeedSegmentActive = false
         highSpeedStopRequestedWhileStarting = false
         highSpeedCaptureFailureReported = false
-        mainHandler.removeCallbacks(highSpeedPoseSamplingRunnable)
+        previewSampler.clear()
 
         try {
             highSpeedSession?.close()
@@ -2368,29 +2383,11 @@ class NativeCapturePipeline(
         }
     }
 
-    private fun scheduleHighSpeedPoseSamplingIfNeeded() {
-        mainHandler.removeCallbacks(highSpeedPoseSamplingRunnable)
-        val view = previewView
-        if (
-            detectionEnabled &&
-                (currentHighSpeedSegmentActive ||
-                    androidHighSpeedCaptureEngine.isPreviewActive) &&
-                view != null &&
-                canSamplePreviewBitmap(
-                    viewAvailable = view.isAvailable,
-                    currentTexture = view.surfaceTexture,
-                    lastRenderedTexture = lastRenderedPreviewTexture,
-                )
-        ) {
-            mainHandler.postDelayed(highSpeedPoseSamplingRunnable, poseFrameIntervalMs)
-        }
-    }
-
     private fun canStartPoseAnalysis(nowMs: Long = System.currentTimeMillis()): Boolean {
         if (!detectionEnabled || isProcessingPose) {
             return false
         }
-        return nowMs - lastPoseAnalysisStartedMs >= poseFrameIntervalMs
+        return nowMs - lastPoseAnalysisStartedMs >= legacyAnalysisIntervalMs
     }
 
     private fun markPoseAnalysisStarted(nowMs: Long = System.currentTimeMillis()) {
@@ -2398,73 +2395,52 @@ class NativeCapturePipeline(
         isProcessingPose = true
     }
 
-    private fun sampleHighSpeedPreviewPoseFrame() {
-        val view = previewView ?: return
-        if (
-            (!currentHighSpeedSegmentActive &&
-                !androidHighSpeedCaptureEngine.isPreviewActive) ||
-            !canSamplePreviewBitmap(
-                viewAvailable = view.isAvailable,
-                currentTexture = view.surfaceTexture,
-                lastRenderedTexture = lastRenderedPreviewTexture,
-            )
+    private fun sampleHighSpeedPreviewPoseFrame(
+        surface: android.graphics.SurfaceTexture,
+        frameTime: Long,
+    ) {
+        val view = previewView
+        if (!detectionEnabled || isProcessingPose || view == null ||
+            view.surfaceTexture !== surface || !view.isAvailable ||
+            (!currentHighSpeedSegmentActive && !androidHighSpeedCaptureEngine.isPreviewActive)
         ) {
+            previewSampler.complete()
             return
         }
-        val nowMs = System.currentTimeMillis()
-        if (!canStartPoseAnalysis(nowMs)) {
+        val bitmap = view.poseBitmap()
+        if (bitmap == null) {
+            previewSampler.complete()
             return
         }
-        val viewWidth = view.width
-        val viewHeight = view.height
-        if (viewWidth <= 0 || viewHeight <= 0) {
-            return
+        if (debugSelfTestActive) debugSelfTestPoseAttempts++
+        markPoseAnalysisStarted()
+        val rotation = displayRotationDegrees()
+        fun releaseFrame() {
+            bitmap.recycle()
+            isProcessingPose = false
+            previewSampler.complete()
         }
-
-        val maxBitmapWidth = if (
-            isHighFpsRollingBuffer() ||
-                androidHighSpeedCaptureEngine.isRunningOrStarting
-        ) {
-            maxHighSpeedPreviewPoseBitmapWidth
-        } else {
-            maxPreviewPoseBitmapWidth
-        }
-        val sampleWidth = minOf(viewWidth, maxBitmapWidth)
-        val sampleHeight = maxOf(1, viewHeight * sampleWidth / viewWidth)
-        val bitmap = try {
-            view.getBitmap(sampleWidth, sampleHeight)
-        } catch (_: Exception) {
-            null
-        } ?: return
-
-        if (debugSelfTestActive) {
-            debugSelfTestPoseAttempts += 1
-        }
-        markPoseAnalysisStarted(nowMs)
-        val rotationDegrees = displayRotationDegrees()
-        val inputImage = InputImage.fromBitmap(bitmap, rotationDegrees)
-        poseDetector.process(inputImage)
-            .addOnSuccessListener(mainExecutor) { pose ->
-                if (debugSelfTestActive) {
-                    debugSelfTestPoseResults += 1
+        try {
+            poseDetector.process(InputImage.fromBitmap(bitmap, rotation))
+                .addOnCompleteListener(mainExecutor) { task ->
+                    try {
+                        if (detectionEnabled && previewView?.surfaceTexture === surface) {
+                            if (task.isSuccessful) {
+                                if (debugSelfTestActive) debugSelfTestPoseResults++
+                                visits.observe(task.result, bitmap, rotation, frameTime)
+                                sendPoseEvent(task.result, bitmap.width, bitmap.height, rotation, frameTime)
+                            } else {
+                                sendError("pose_detection_failed", task.exception?.message ?: "Pose detection failed.")
+                            }
+                        }
+                    } finally {
+                        releaseFrame()
+                    }
                 }
-                sendPoseEvent(
-                    pose = pose,
-                    imageWidth = bitmap.width,
-                    imageHeight = bitmap.height,
-                    rotationDegrees = rotationDegrees,
-                )
-            }
-            .addOnFailureListener(mainExecutor) { error ->
-                sendError(
-                    code = "pose_detection_failed",
-                    message = error.message ?: "Pose detection failed.",
-                )
-            }
-            .addOnCompleteListener(mainExecutor) {
-                isProcessingPose = false
-                bitmap.recycle()
-            }
+        } catch (error: Exception) {
+            releaseFrame()
+            sendError("pose_detection_failed", error.message ?: "Pose detection failed.")
+        }
     }
 
     @OptIn(ExperimentalGetImage::class)
@@ -2558,6 +2534,7 @@ class NativeCapturePipeline(
         imageWidth: Int,
         imageHeight: Int,
         rotationDegrees: Int,
+        timestampMs: Long = System.currentTimeMillis(),
     ) {
         val orientedWidth = if (rotationDegrees == 90 || rotationDegrees == 270) {
             imageHeight.toDouble()
@@ -2593,7 +2570,7 @@ class NativeCapturePipeline(
         eventSink?.success(
             mapOf(
                 "type" to "pose",
-                "timestampMs" to System.currentTimeMillis(),
+                "timestampMs" to timestampMs,
                 "landmarks" to landmarks,
             ),
         )

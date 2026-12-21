@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../../../app/providers.dart';
+import '../../../../room/controller.dart';
 import '../../../../l10n/app_l10n.dart';
 import '../../../../l10n/app_localizations.dart';
 import '../../../../core/config/app_constants.dart';
@@ -56,6 +57,71 @@ class _CapturePageState extends ConsumerState<CapturePage>
   final CapturePlatformChannel _capturePlatformChannel =
       const CapturePlatformChannel();
   late final DualCameraSyncService _dualCameraSyncService;
+  late final PracticeRoom _room;
+  bool _roomStopped = false;
+
+  bool _roomAllowed() =>
+      mounted &&
+      ref.read(appTabProvider) == 0 &&
+      !_settingsOrDefaults().dualCameraRole.isActive &&
+      !_settingsOrDefaults().rtmpEnabled &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  bool _roomRecording() =>
+      mounted && ref.read(captureControllerProvider).isRecording;
+
+  Future<bool> _roomArm(bool enable) async {
+    if (!_roomAllowed() ||
+        !ref.read(captureControllerProvider).hasCameraPermission) {
+      throw StateError('请在手机授权并保持录像页在前台');
+    }
+    if (_pendingSwingEvent != null || _isFinalizingBufferedClip)
+      throw StateError('正在保存');
+    _roomStopped = !enable;
+    if (!enable) {
+      if (_roomRecording()) await _stopNativeRollingBuffer();
+      return false;
+    }
+    if (!ref.read(captureControllerProvider).isRunning) await _toggleSession();
+    if (_room.peer != null) await _capturePlatformChannel.stopDetection();
+    if (!_roomRecording())
+      await _startNativeRollingBuffer(waitForRecordingSegment: true);
+    return _roomRecording();
+  }
+
+  Future<void> _roomCapture() async {
+    if (!_roomRecording() ||
+        _pendingSwingEvent != null ||
+        _isFinalizingBufferedClip ||
+        _isCaptureLocked() ||
+        (_lastBufferedFrameCount ?? 0) < 2) {
+      throw StateError('缓冲未就绪或正在保存，请稍后再试');
+    }
+    final event = _fallbackSwingEvent();
+    _armCaptureLock(event);
+    _pendingSwingEvent = event;
+    _pendingClipIdOverride = DateTime.now().microsecondsSinceEpoch.toString();
+    final roomHost = _room.host!;
+    final previousCount = roomHost.db.swings.length;
+    await _finalizeBufferedSwing();
+    final swings = roomHost.db.swings;
+    if (swings.length <= previousCount ||
+        swings.values.last['views']['front'] == null) {
+      throw StateError('主机片段未能归档，请检查手机');
+    }
+  }
+
+  Future<void> _showRoom() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => RoomPanel(_room),
+    );
+    if (!_room.active) _roomStopped = false;
+    if (mounted) setState(() {});
+  }
+
   final List<CameraDescription> _cameras = [];
   final PoseDetectionService _poseDetectionService = PoseDetectionService();
 
@@ -195,6 +261,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   Future<void> _startRollingBufferOnLaunch() async {
+    if (_room.active && (_roomStopped || _room.peer != null)) return;
     if (!_useNativeCapturePipeline ||
         !mounted ||
         _startupBufferStartInFlight ||
@@ -338,6 +405,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   @override
   void initState() {
     super.initState();
+    _room = PracticeRoom(_roomArm, _roomCapture, _roomRecording, _roomAllowed);
     _dualCameraSyncService = DualCameraSyncService();
     _dualCameraState = _dualCameraSyncService.state;
     _dualCameraStateSubscription = _dualCameraSyncService.states.listen((
@@ -372,6 +440,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   @override
   void dispose() {
+    _room.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _autoStopTimer?.cancel();
     _captureCooldownTimer?.cancel();
@@ -431,7 +500,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
     switch (event) {
       case NativePoseEvent():
         final now = DateTime.now();
-        if (_lastNativePoseHandledAt != null &&
+        if (Platform.isAndroid && _room.peer != null) break;
+        if (!Platform.isAndroid && _lastNativePoseHandledAt != null &&
             now.difference(_lastNativePoseHandledAt!) <
                 const Duration(milliseconds: 80)) {
           break;
@@ -1214,12 +1284,17 @@ class _CapturePageState extends ConsumerState<CapturePage>
         .setSavingState(AppL10n.current.savingBufferedClipNative);
 
     try {
-      final savedPath = await _capturePlatformChannel.saveBufferedClip(
-        outputPath: outputPath,
-        triggerEpochMs: event.triggeredAt.millisecondsSinceEpoch,
-        preRollMs: effectivePreRollMs,
-        postRollMs: effectivePostRollMs,
-      );
+      final savedPath = _room.host != null
+          ? await _room.saveFront(
+              outputPath,
+              event.triggeredAt.millisecondsSinceEpoch,
+            )
+          : await _capturePlatformChannel.saveBufferedClip(
+              outputPath: outputPath,
+              triggerEpochMs: event.triggeredAt.millisecondsSinceEpoch,
+              preRollMs: effectivePreRollMs,
+              postRollMs: effectivePostRollMs,
+            );
       final finalPath = savedPath != null && savedPath.isNotEmpty
           ? savedPath
           : outputPath;
@@ -1311,7 +1386,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
             .read(captureControllerProvider.notifier)
             .setLastMessage(AppL10n.current.savedToHistoryAndPhotos);
       }
-      if (_isCaptureLocked() &&
+      if (!_room.active && _isCaptureLocked() &&
           ref.read(captureControllerProvider).isRecording) {
         _rearmBufferAfterCooldown = true;
         await _stopNativeRollingBuffer();
@@ -1833,6 +1908,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   Future<void> _startManualCaptureFromBuffer() async {
+    if (_room.peer != null) return;
+    _roomStopped = false;
     final settings =
         ref.read(settingsControllerProvider).value ??
         CaptureSettings.defaults();
@@ -2169,6 +2246,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
       return;
     }
 
+    if (_room.peer != null || (_room.host != null && (_roomStopped || _isFinalizingBufferedClip))) return;
     if (_useNativeCapturePipeline) {
       if (previous?.detectionState.stage != DetectionStage.swingDetected &&
           next.detectionState.stage == DetectionStage.swingDetected) {
@@ -2273,6 +2351,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   Future<void> _toggleRecording() async {
+    if (_room.peer != null) {
+      await _showRoom();
+      return;
+    }
+    if (_room.host != null) _roomStopped = _roomRecording();
     final sessionState = ref.read(captureControllerProvider);
     if (!sessionState.hasCameraPermission) {
       await openAppSettings();
@@ -3099,6 +3182,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
       if (prev == null || curr == null) {
         return;
       }
+      if (_room.active && (curr.dualCameraRole.isActive || curr.rtmpEnabled)) {
+        unawaited(_room.stop());
+      }
       if (prev.dualCameraRole != curr.dualCameraRole ||
           prev.dualCameraTransportMode != curr.dualCameraTransportMode) {
         unawaited(_applyDualCameraSettings(curr));
@@ -3165,6 +3251,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (Platform.isAndroid)
+                      IconButton.filledTonal(
+                        onPressed: _showRoom,
+                        tooltip: '多机位练习场',
+                        icon: Icon(_room.active ? Icons.cast_connected : Icons.cast),
+                      ),
                     if (_useNativeCapturePipeline || _cameras.length > 1)
                       Padding(
                         padding: const EdgeInsets.only(right: 8),

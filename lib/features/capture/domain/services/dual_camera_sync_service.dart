@@ -384,7 +384,8 @@ class DualCameraSyncService {
     var expectedClipBytes = 0;
 
     Future<void> finishClipIfComplete() async {
-      if (header == null ||
+      final payload = header;
+      if (payload == null ||
           clipSink == null ||
           clipFile == null ||
           receivedClipBytes < expectedClipBytes) {
@@ -395,7 +396,6 @@ class DualCameraSyncService {
       await sink.flush();
       await sink.close();
       clipSink = null;
-      final payload = header;
       final clip = RemoteDualCameraClip(
         swingId: payload['swingId'] as String? ?? '',
         senderDeviceId: payload['senderDeviceId'] as String? ?? '',

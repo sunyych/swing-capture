@@ -741,6 +741,22 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_preserves_120fps_pts_after_wrap_and_a_missing_frame() {
+        let mut ring = EncodedRollingBuffer::new(4_000_000, 640, 6400).unwrap();
+        let pts = |i: usize| 9_000_000_000 + i as i64 * 1_000_000 / 120;
+        for i in (0..=960).filter(|&i| i != 719) {
+            let flags = if i % 120 == 0 { KEY_FRAME_FLAG } else { 0 };
+            assert_eq!(ring.push(&frame(i, 10), pts(i), flags), 0);
+        }
+        let snapshot = ring.snapshot_from_keyframe().unwrap();
+        assert_eq!(snapshot.samples.len(), 480);
+        for (sample, i) in snapshot.samples.iter().zip((480..=960).filter(|&i| i != 719)) {
+            assert_eq!(sample.presentation_time_us, pts(i));
+            assert_eq!(&snapshot.data[sample.offset..sample.offset + 10], frame(i, 10));
+        }
+    }
+
+    #[test]
     fn push_reuses_preallocated_arena_and_metadata() {
         let mut ring = EncodedRollingBuffer::new(1_000_000, 8, 128).unwrap();
         let arena_ptr = ring.arena.as_ptr();

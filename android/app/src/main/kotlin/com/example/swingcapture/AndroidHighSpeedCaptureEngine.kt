@@ -31,7 +31,7 @@ import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import androidx.core.content.ContextCompat
-import io.flutter.embedding.android.FlutterActivity
+import android.app.Activity
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -181,7 +181,7 @@ internal data class RollingBufferMetrics(
 }
 
 class AndroidHighSpeedCaptureEngine(
-    private val activity: FlutterActivity,
+    private val activity: Activity,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val encoderExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -232,6 +232,7 @@ class AndroidHighSpeedCaptureEngine(
     private var clipSaveInFlight: Boolean = false
     private var lastMotionTriggerMs: Long = 0L
 
+    var roomMode = false
     private val motionSamplingRunnable = object : Runnable {
         override fun run() {
             sampleMotionFrame()
@@ -445,7 +446,7 @@ class AndroidHighSpeedCaptureEngine(
                 result.success(null)
                 return true
             }
-            "saveBufferedClip" -> {
+            "saveRoomClip", "saveBufferedClip" -> {
                 val args = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
                 val outputPath = args["outputPath"] as? String
                 val triggerEpochMs = (args["triggerEpochMs"] as? Number)?.toLong()
@@ -462,6 +463,7 @@ class AndroidHighSpeedCaptureEngine(
                     motionScore = 0.0,
                     outputFile = File(outputPath),
                     result = result,
+                    withTiming = call.method == "saveRoomClip",
                 )
                 return true
             }
@@ -1134,6 +1136,10 @@ class AndroidHighSpeedCaptureEngine(
             setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, config.targetFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // The Rust ring consumes samples in presentation order.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
         }
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -1671,6 +1677,7 @@ class AndroidHighSpeedCaptureEngine(
     }
 
     private fun sampleMotionFrame() {
+        if (roomMode) return
         val view = previewView ?: return
         if (!captureRunning || !isPreviewFrameAvailable) {
             return
@@ -1703,6 +1710,7 @@ class AndroidHighSpeedCaptureEngine(
         motionScore: Double,
         outputFile: File,
         result: MethodChannel.Result?,
+        withTiming: Boolean = false,
     ) {
         if (clipSaveInFlight) {
             result?.error("clip_save_busy", "A rolling-buffer clip is already being saved.", null)
@@ -1715,13 +1723,20 @@ class AndroidHighSpeedCaptureEngine(
             sendError("rolling_buffer_empty", message)
             return
         }
+        val lastUs = snapshot.samplePresentationTimeUs(snapshot.sampleCount-1)
+        val age = minOf(System.nanoTime()/1000 - lastUs,
+            android.os.SystemClock.elapsedRealtimeNanos()/1000 - lastUs)
+        val endMs = System.currentTimeMillis() - if (age in 0..500000) age / 1000 else 0L
         clipSaveInFlight = true
         clipSaverExecutor.execute {
             try {
                 val saved = NativeClipSaver.save(snapshot, outputFile)
                 mainHandler.post {
                     clipSaveInFlight = false
-                    result?.success(saved.file.absolutePath)
+                    if (withTiming) {
+                        result?.success(mapOf("path" to saved.file.absolutePath,
+                            "start" to endMs - saved.durationMs, "duration" to saved.durationMs))
+                    } else result?.success(saved.file.absolutePath)
                     emit(
                         "ClipSaved",
                         mapOf(
@@ -1732,7 +1747,7 @@ class AndroidHighSpeedCaptureEngine(
                             "motionScore" to motionScore,
                             "width" to snapshot.width,
                             "height" to snapshot.height,
-                            "fps" to (saved.achievedFps ?: snapshot.targetFps.toDouble()),
+                            "fps" to saved.achievedFps,
                             "targetFps" to snapshot.targetFps,
                             "sizeBytes" to saved.file.length(),
                         ),
@@ -1950,33 +1965,12 @@ class AndroidHighSpeedCaptureEngine(
         return candidates
     }
 
-    private fun selectRangeForFps(ranges: List<Range<Int>>, desiredFps: Int): Range<Int>? {
-        if (ranges.isEmpty()) {
-            return null
-        }
-        return ranges
-            .filter { it.upper == desiredFps }
-            .sortedWith(
-                compareBy<Range<Int>> { if (it.lower == it.upper) 0 else 1 }
-                    .thenBy { abs(it.upper - desiredFps) }
-                    .thenByDescending { it.lower },
-            )
-            .firstOrNull()
-    }
+    // A variable 30–120 range can run at preview speed in low light.
+    private fun selectRangeForFps(ranges: List<Range<Int>>, desiredFps: Int): Range<Int>? =
+        ranges.firstOrNull { it.lower == desiredFps && it.upper == desiredFps }
 
-    private fun selectStandardRangeForFps(ranges: List<Range<Int>>, desiredFps: Int): Range<Int>? {
-        if (ranges.isEmpty()) {
-            return null
-        }
-        return ranges
-            .filter { it.upper >= desiredFps }
-            .sortedWith(
-                compareBy<Range<Int>> { abs(it.upper - desiredFps) }
-                    .thenBy { if (it.lower == it.upper) 0 else 1 }
-                    .thenByDescending { it.lower },
-            )
-            .firstOrNull()
-    }
+    private fun selectStandardRangeForFps(ranges: List<Range<Int>>, desiredFps: Int): Range<Int>? =
+        ranges.filter { it.upper == desiredFps }.maxByOrNull { it.lower }
 
     private fun bitrateFor(size: Size, fps: Int): Int {
         val pixels = size.width * size.height
@@ -2083,7 +2077,7 @@ private object NativeClipSaver {
             MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
         )
         var muxerStarted = false
-        var writtenFrameCount = 0
+        val expectedPtsUs = LongArray(snapshot.sampleCount)
         try {
             snapshot.format.setInteger(MediaFormat.KEY_FRAME_RATE, snapshot.targetFps)
             val trackIndex = muxer.addTrack(snapshot.format)
@@ -2096,14 +2090,13 @@ private object NativeClipSaver {
             val sampleBuffer = ByteBuffer.allocateDirect(snapshot.maxSampleSize)
             for (index in 0 until snapshot.sampleCount) {
                 val sampleSize = snapshot.sampleSize(index)
-                if (sampleSize <= 0) {
-                    continue
-                }
+                check(sampleSize > 0) { "Empty encoded sample at $index" }
                 val presentationTimeUs = snapshot.samplePresentationTimeUs(index)
-                val ptsUs = (presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
-                if (ptsUs < previousPtsUs - firstPtsUs) {
-                    continue
+                check(index == 0 || presentationTimeUs > previousPtsUs) {
+                    "Non-increasing Rust snapshot timestamp at $index"
                 }
+                val ptsUs = presentationTimeUs - firstPtsUs
+                expectedPtsUs[index] = ptsUs
                 sampleBuffer.clear()
                 val copied = snapshot.copySample(index, sampleBuffer)
                 if (copied != sampleSize) {
@@ -2117,10 +2110,6 @@ private object NativeClipSaver {
                 info.set(0, copied, ptsUs, flags)
                 muxer.writeSampleData(trackIndex, sampleBuffer, info)
                 previousPtsUs = presentationTimeUs
-                writtenFrameCount += 1
-            }
-            if (writtenFrameCount == 0) {
-                throw IllegalStateException("No encoded video samples were written.")
             }
         } finally {
             if (muxerStarted) {
@@ -2134,12 +2123,12 @@ private object NativeClipSaver {
             } catch (_: Exception) {
             }
         }
-        return inspectSavedClip(outputFile, writtenFrameCount)
+        return inspectSavedClip(outputFile, expectedPtsUs)
     }
 
     private fun inspectSavedClip(
         outputFile: File,
-        expectedFrameCount: Int,
+        expectedPtsUs: LongArray,
     ): SavedClipResult {
         val extractor = MediaExtractor()
         try {
@@ -2158,6 +2147,11 @@ private object NativeClipSaver {
                 if (ptsUs < 0L) {
                     break
                 }
+                // MP4 track timescale conversion can round sub-millisecond timestamps.
+                check(frameCount < expectedPtsUs.size && ptsUs > lastPtsUs &&
+                    abs(ptsUs - expectedPtsUs[frameCount]) <= 1_000L) {
+                    "Saved MP4 timestamp mismatch at frame $frameCount ($ptsUs us)"
+                }
                 if (firstPtsUs < 0L) {
                     firstPtsUs = ptsUs
                 }
@@ -2170,9 +2164,9 @@ private object NativeClipSaver {
             if (frameCount <= 0 || firstPtsUs < 0L || lastPtsUs < firstPtsUs) {
                 throw IllegalStateException("Saved MP4 video track has no readable samples.")
             }
-            if (frameCount != expectedFrameCount) {
+            if (frameCount != expectedPtsUs.size) {
                 throw IllegalStateException(
-                    "Saved MP4 sample count mismatch: wrote=$expectedFrameCount read=$frameCount.",
+                    "Saved MP4 sample count mismatch: wrote=${expectedPtsUs.size} read=$frameCount.",
                 )
             }
             val durationMs = (lastPtsUs - firstPtsUs) / 1000L
@@ -2180,8 +2174,8 @@ private object NativeClipSaver {
                 file = outputFile,
                 durationMs = durationMs,
                 frameCount = frameCount,
-                achievedFps = if (frameCount > 1 && durationMs > 0L) {
-                    (frameCount - 1) * 1000.0 / durationMs.toDouble()
+                achievedFps = if (frameCount > 1 && lastPtsUs > firstPtsUs) {
+                    (frameCount - 1) * 1_000_000.0 / (lastPtsUs - firstPtsUs)
                 } else {
                     null
                 },

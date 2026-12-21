@@ -67,6 +67,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         nativeCapturePipeline = NativeCapturePipeline(this)
+        nativeCapturePipeline.attachRoom(MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "swingcapture/room"))
         dualCameraBleControl = DualCameraBleControl(this)
 
         flutterEngine.platformViewsController.registry.registerViewFactory(

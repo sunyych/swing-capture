@@ -1,6 +1,8 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:swingcapture/app/providers.dart';
+import 'package:swingcapture/l10n/app_l10n.dart';
+import 'package:swingcapture/l10n/app_localizations_en.dart';
 import 'package:swingcapture/core/models/capture_record.dart';
 import 'package:swingcapture/core/models/capture_settings.dart';
 import 'package:swingcapture/features/history/data/history_repository.dart';
@@ -36,6 +38,7 @@ class _FakeSettingsRepository implements SettingsRepository {
 }
 
 void main() {
+  setUpAll(() => AppL10n.load(AppLocalizationsEn()));
   test('manual capture save persists and refreshes history list', () async {
     final historyRepository = _MemoryHistoryRepository();
     final container = ProviderContainer(
