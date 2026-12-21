@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SwingCapture 训练台</title>
+    <link rel="stylesheet" href="/train_studio.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <div class="eyebrow">SwingCapture</div>
+        <h1>训练台</h1>
+      </div>
+      <div class="stats">
+        <span id="extractStat">骨架：待命</span>
+        <span id="sampleStat">样本：0</span>
+        <span id="trainStat">训练：未开始</span>
+      </div>
+      <div class="top-actions">
+        <button id="refreshBtn" type="button">刷新目录</button>
+        <button id="importBtn" type="button">导入视频</button>
+        <button id="trainBtn" type="button" disabled>训练并更新模型</button>
+      </div>
+    </header>
+    <p id="banner" class="banner hidden"></p>
+    <main class="layout">
+      <aside class="panel library">
+        <h2>视频库</h2>
+        <p id="libraryHint" class="hint"></p>
+        <div id="videoList" class="video-list"></div>
+      </aside>
+      <section class="panel stage">
+        <div class="stage-head">
+          <h2 id="currentTitle">选择一段视频</h2>
+          <label class="complete-toggle">
+            <input id="timelineComplete" type="checkbox" />
+            这段时间轴已看完
+          </label>
+        </div>
+        <div class="player-wrap">
+          <video id="player" controls preload="metadata"></video>
+          <canvas id="overlay"></canvas>
+        </div>
+        <div class="timeline-wrap">
+          <div id="timeline" class="timeline"></div>
+          <div class="timeline-actions">
+            <button id="markStartBtn" type="button">标记开始 (I)</button>
+            <button id="markEndBtn" type="button">标记结束 (O)</button>
+            <button id="deleteRangeBtn" type="button">删除选中区间</button>
+            <span id="markHint" class="hint">先标开始，再标结束。也可在时间轴上拖选。</span>
+          </div>
+        </div>
+        <div id="rangeList" class="range-list"></div>
+      </section>
+      <aside class="panel candidates">
+        <h2>候选片段</h2>
+        <div id="candidateList" class="candidate-list"></div>
+        <div class="label-actions">
+          <button data-label="baseball_swing" type="button">Swing (D)</button>
+          <button data-label="other" type="button">Other (A)</button>
+          <button data-label="skip" type="button">Skip (S)</button>
+        </div>
+        <h2>训练日志</h2>
+        <pre id="trainLogs" class="logs">还没有训练任务。</pre>
+        <div id="backupBox" class="backup-box"></div>
+      </aside>
+    </main>
+    <script src="/train_studio.js"></script>
+  </body>
+</html>

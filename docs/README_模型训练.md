@@ -78,6 +78,18 @@ pip install -r scripts/requirements-llm-train.txt
 - `requirements-train.txt` 里包含 `Flask`、`numpy`、`scikit-learn`
 - `requirements-llm-train.txt` 里包含 `torch`、`transformers`、`datasets`
 
+## 电脑端训练台
+
+如果只想在电脑上完成导入、骨架、标注和更新模型，直接启动训练台：
+
+```bash
+python scripts/launch_train_studio.py --open-browser
+```
+
+训练台默认扫描 `D:\Photos\Swing-Capture`，也可以再手动导入其他 MP4。骨架提取完成后，可以给自动候选片段标 `swing / other`，也可以在完整视频时间轴上补标 swing 区间。样本足够后，训练台会导出 TFLite，并写回 `assets/models/`。
+
+姿态提取使用项目里的 `.venv-pose`，TFLite 训练使用 `.venv-tf`。
+
 ## 四、第一步：把多个短视频读成 pose JSON
 
 如果你已经有很多挥棒短视频，推荐直接用批量入口：

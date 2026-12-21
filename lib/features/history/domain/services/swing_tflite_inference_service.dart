@@ -6,6 +6,8 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:path_provider/path_provider.dart';
 import 'package:tflite_flutter/tflite_flutter.dart';
 
+import 'swing_tflite_model_cache.dart';
+
 class SwingTfliteInferenceResult {
   const SwingTfliteInferenceResult({
     required this.label,
@@ -67,12 +69,8 @@ class SwingTfliteInferenceService {
     final modelFile = File(modelPath);
     final labelsFile = File(labelsPath);
 
-    if (!modelFile.existsSync()) {
-      await _tryMaterializeAssetToFile(_modelAssetPath, modelFile);
-    }
-    if (!labelsFile.existsSync()) {
-      await _tryMaterializeAssetToFile(_labelsAssetPath, labelsFile);
-    }
+    await _refreshCacheFromAsset(_modelAssetPath, modelFile);
+    await _refreshCacheFromAsset(_labelsAssetPath, labelsFile);
 
     if (!modelFile.existsSync()) {
       throw StateError(
@@ -93,16 +91,16 @@ class SwingTfliteInferenceService {
     }
   }
 
-  Future<void> _tryMaterializeAssetToFile(String assetPath, File target) async {
+  Future<void> _refreshCacheFromAsset(String assetPath, File target) async {
     try {
       final byteData = await rootBundle.load(assetPath);
-      target.parent.createSync(recursive: true);
-      await target.writeAsBytes(
-        byteData.buffer.asUint8List(
-          byteData.offsetInBytes,
-          byteData.lengthInBytes,
-        ),
-        flush: true,
+      final assetBytes = byteData.buffer.asUint8List(
+        byteData.offsetInBytes,
+        byteData.lengthInBytes,
+      );
+      await refreshCachedFileFromAsset(
+        cacheFile: target,
+        assetBytes: assetBytes,
       );
     } catch (_) {
       // Keep fallback behavior: caller checks file existence afterwards.

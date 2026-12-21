@@ -1,0 +1,413 @@
+const state = {
+  data: null,
+  sourceId: null,
+  candidateId: null,
+  rangeId: null,
+  pose: null,
+  markStartMs: null,
+  dragStartX: null,
+};
+
+const els = {
+  banner: document.getElementById("banner"),
+  extractStat: document.getElementById("extractStat"),
+  sampleStat: document.getElementById("sampleStat"),
+  trainStat: document.getElementById("trainStat"),
+  trainBtn: document.getElementById("trainBtn"),
+  videoList: document.getElementById("videoList"),
+  libraryHint: document.getElementById("libraryHint"),
+  currentTitle: document.getElementById("currentTitle"),
+  player: document.getElementById("player"),
+  overlay: document.getElementById("overlay"),
+  timeline: document.getElementById("timeline"),
+  rangeList: document.getElementById("rangeList"),
+  candidateList: document.getElementById("candidateList"),
+  timelineComplete: document.getElementById("timelineComplete"),
+  trainLogs: document.getElementById("trainLogs"),
+  backupBox: document.getElementById("backupBox"),
+  markHint: document.getElementById("markHint"),
+};
+
+const CONNECTIONS = [
+  ["nose", "left_shoulder"],
+  ["nose", "right_shoulder"],
+  ["left_shoulder", "right_shoulder"],
+  ["left_shoulder", "left_elbow"],
+  ["left_elbow", "left_wrist"],
+  ["right_shoulder", "right_elbow"],
+  ["right_elbow", "right_wrist"],
+  ["left_shoulder", "left_hip"],
+  ["right_shoulder", "right_hip"],
+  ["left_hip", "right_hip"],
+];
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload.error || `请求失败: ${path}`);
+  }
+  return payload;
+}
+
+function showBanner(message) {
+  els.banner.textContent = message || "";
+  els.banner.classList.toggle("hidden", !message);
+}
+
+function currentVideo() {
+  return (state.data?.library?.videos || []).find((item) => item.source_id === state.sourceId) || null;
+}
+
+function currentCandidates() {
+  return (state.data?.manifest?.candidates || []).filter(
+    (item) => item.source_id === state.sourceId && item.candidate_kind === "pose_candidate",
+  );
+}
+
+function currentRanges() {
+  return state.data?.ranges?.[state.sourceId] || [];
+}
+
+function render() {
+  const data = state.data;
+  if (!data) return;
+  const videos = data.library.videos || [];
+  if (!state.sourceId && videos.length) {
+    state.sourceId = videos[0].source_id;
+  }
+  const video = currentVideo();
+  els.libraryHint.textContent = data.library.video_dir_exists
+    ? `默认目录：${data.library.video_dir}`
+    : `默认目录不存在：${data.library.video_dir}。请导入视频，或把文件放回该目录。`;
+  els.videoList.innerHTML = videos.map((item) => `
+    <div class="video-item ${item.source_id === state.sourceId ? "active" : ""}" data-source="${item.source_id}">
+      <div class="name">${item.name}</div>
+      <div class="meta">${item.candidate_count || 0} 个候选 · ${item.labeled_count || 0} 已标 · ${item.range_count || 0} 段 swing</div>
+      <span class="badge ${item.status}">${statusText(item)}</span>
+      ${item.error ? `<div class="meta">${item.error}</div>` : ""}
+    </div>
+  `).join("") || `<div class="hint">没有找到 MP4。</div>`;
+
+  els.currentTitle.textContent = video ? video.name : "选择一段视频";
+  els.timelineComplete.checked = Boolean(video?.timeline_complete);
+  els.timelineComplete.disabled = !video || video.status !== "ready";
+
+  const extract = data.extract;
+  els.extractStat.textContent = extract
+    ? `骨架：${extract.name} ${extract.progress || 0}%`
+    : `骨架：${videos.filter((item) => item.status === "ready").length}/${videos.length} 完成`;
+  els.sampleStat.textContent = `样本：${data.samples.sample_count}（swing ${data.samples.positive_count} / other ${data.samples.negative_count}）`;
+  const gate = data.train_gate;
+  els.trainBtn.disabled = !gate.can_train;
+  els.trainBtn.title = gate.can_train ? "开始训练" : gate.reasons.join("；");
+  const job = data.train_job;
+  els.trainStat.textContent = job ? `训练：${job.message || job.status}` : (gate.can_train ? "训练：可以开始" : `训练：${gate.reasons[0] || "未就绪"}`);
+  els.trainLogs.textContent = job?.logs?.length ? job.logs.join("\n") : "还没有训练任务。";
+  els.backupBox.innerHTML = (data.backups || []).slice(0, 5).map((item) => `
+    <button type="button" data-backup="${item.id}">还原备份 ${item.id}</button>
+  `).join("");
+
+  renderCandidates();
+  renderRanges();
+  renderTimeline();
+  if (video && els.player.dataset.source !== video.source_id) {
+    loadVideo(video);
+  }
+}
+
+function statusText(item) {
+  if (item.status === "extracting") return `提取中 ${item.progress || 0}%`;
+  if (item.status === "ready") return "可标注";
+  if (item.status === "failed") return "失败，可重试";
+  if (item.status === "duplicate") return `重复于 ${item.duplicate_of}`;
+  return "等待提取";
+}
+
+function renderCandidates() {
+  const labels = state.data.labels || {};
+  const candidates = currentCandidates();
+  if (!state.candidateId && candidates.length) state.candidateId = candidates[0].candidate_id;
+  els.candidateList.innerHTML = candidates.map((item) => {
+    const label = labels[item.candidate_id]?.label || "未标注";
+    return `
+      <div class="candidate-item ${item.candidate_id === state.candidateId ? "active" : ""}" data-candidate="${item.candidate_id}">
+        <div class="name">${item.candidate_id.split("_candidate_").pop()}</div>
+        <div class="meta">${Math.round(item.window_start_ms)} - ${Math.round(item.window_end_ms)} ms</div>
+        <span class="badge">${label}</span>
+      </div>
+    `;
+  }).join("") || `<div class="hint">这段视频还没有候选。等骨架提取完成后会出现。</div>`;
+}
+
+function renderRanges() {
+  els.rangeList.innerHTML = currentRanges().map((item) => `
+    <div class="range-item ${item.range_id === state.rangeId ? "active" : ""}" data-range="${item.range_id}">
+      swing ${Math.round(item.start_ms)} - ${Math.round(item.end_ms)} ms
+    </div>
+  `).join("") || `<div class="hint">还没有时间轴 swing 区间。</div>`;
+}
+
+function renderTimeline() {
+  const duration = (els.player.duration || 0) * 1000;
+  const blocks = [];
+  for (const item of currentCandidates()) {
+    blocks.push(blockHtml(item.window_start_ms, item.window_end_ms, duration, "candidate"));
+  }
+  for (const item of currentRanges()) {
+    blocks.push(blockHtml(item.start_ms, item.end_ms, duration, "swing"));
+  }
+  const playhead = duration ? ((els.player.currentTime * 1000) / duration) * 100 : 0;
+  els.timeline.innerHTML = `${blocks.join("")}<div class="block playhead" style="left:${playhead}%"></div>`;
+}
+
+function blockHtml(startMs, endMs, duration, kind) {
+  if (!duration) return "";
+  const left = Math.max(0, (startMs / duration) * 100);
+  const width = Math.max(0.4, ((endMs - startMs) / duration) * 100);
+  return `<div class="block ${kind}" style="left:${left}%;width:${width}%"></div>`;
+}
+
+async function loadVideo(video) {
+  els.player.dataset.source = video.source_id;
+  els.player.src = `/api/video/${video.source_id}`;
+  state.pose = null;
+  if (video.status === "ready") {
+    try {
+      state.pose = await api(`/api/pose/${video.source_id}`);
+    } catch (error) {
+      showBanner(error.message);
+    }
+  }
+}
+
+function nearestFrame(timestampMs) {
+  const frames = state.pose?.frames || [];
+  if (!frames.length) return null;
+  let best = frames[0];
+  let bestDelta = Math.abs(best.timestamp_ms - timestampMs);
+  for (const frame of frames) {
+    const delta = Math.abs(frame.timestamp_ms - timestampMs);
+    if (delta < bestDelta) {
+      best = frame;
+      bestDelta = delta;
+    }
+  }
+  return best;
+}
+
+function drawOverlay() {
+  const canvas = els.overlay;
+  const video = els.player;
+  const width = video.clientWidth;
+  const height = video.clientHeight;
+  if (!width || !height) {
+    requestAnimationFrame(drawOverlay);
+    return;
+  }
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, width, height);
+  const frame = nearestFrame(video.currentTime * 1000);
+  if (frame?.landmarks) {
+    ctx.strokeStyle = "#2dd4bf";
+    ctx.fillStyle = "#fbbf24";
+    ctx.lineWidth = 2;
+    for (const [a, b] of CONNECTIONS) {
+      const pa = frame.landmarks[a];
+      const pb = frame.landmarks[b];
+      if (!pa || !pb) continue;
+      ctx.beginPath();
+      ctx.moveTo(pa.x * width, pa.y * height);
+      ctx.lineTo(pb.x * width, pb.y * height);
+      ctx.stroke();
+    }
+    for (const point of Object.values(frame.landmarks)) {
+      ctx.beginPath();
+      ctx.arc(point.x * width, point.y * height, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  renderTimeline();
+  requestAnimationFrame(drawOverlay);
+}
+
+async function refresh() {
+  try {
+    state.data = await api("/api/state");
+    showBanner("");
+    render();
+  } catch (error) {
+    showBanner(error.message);
+  }
+}
+
+async function labelCurrent(label) {
+  if (!state.candidateId) return;
+  state.data = await api("/api/labels", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ candidate_id: state.candidateId, label }),
+  });
+  const candidates = currentCandidates();
+  const index = candidates.findIndex((item) => item.candidate_id === state.candidateId);
+  if (index >= 0 && index < candidates.length - 1) {
+    state.candidateId = candidates[index + 1].candidate_id;
+  }
+  render();
+}
+
+async function saveRange(startMs, endMs) {
+  if (!state.sourceId) return;
+  state.data = await api("/api/ranges", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source_id: state.sourceId, start_ms: startMs, end_ms: endMs }),
+  });
+  state.markStartMs = null;
+  els.markHint.textContent = "区间已保存。可继续标下一段 swing。";
+  render();
+}
+
+document.getElementById("refreshBtn").onclick = async () => {
+  state.data = await api("/api/refresh", { method: "POST" });
+  render();
+};
+document.getElementById("importBtn").onclick = async () => {
+  state.data = await api("/api/import", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  render();
+};
+document.getElementById("trainBtn").onclick = async () => {
+  try {
+    const payload = await api("/api/train/start", { method: "POST" });
+    state.data = payload.state;
+    render();
+  } catch (error) {
+    showBanner(error.message);
+  }
+};
+document.getElementById("markStartBtn").onclick = () => {
+  state.markStartMs = els.player.currentTime * 1000;
+  els.markHint.textContent = `已标记开始 ${Math.round(state.markStartMs)} ms，请再标记结束。`;
+};
+document.getElementById("markEndBtn").onclick = async () => {
+  if (state.markStartMs == null) {
+    showBanner("请先标记 swing 开始。");
+    return;
+  }
+  await saveRange(state.markStartMs, els.player.currentTime * 1000);
+};
+document.getElementById("deleteRangeBtn").onclick = async () => {
+  if (!state.sourceId || !state.rangeId) return;
+  state.data = await api("/api/ranges", {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source_id: state.sourceId, range_id: state.rangeId }),
+  });
+  state.rangeId = null;
+  render();
+};
+els.timelineComplete.onchange = async () => {
+  if (!state.sourceId) return;
+  state.data = await api("/api/timeline-complete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source_id: state.sourceId, complete: els.timelineComplete.checked }),
+  });
+  render();
+};
+els.videoList.onclick = async (event) => {
+  const item = event.target.closest("[data-source]");
+  if (!item) return;
+  state.sourceId = item.dataset.source;
+  state.candidateId = null;
+  state.rangeId = null;
+  const video = currentVideo();
+  if (video?.status === "failed") {
+    state.data = await api(`/api/retry/${video.source_id}`, { method: "POST" });
+  }
+  render();
+};
+els.candidateList.onclick = (event) => {
+  const item = event.target.closest("[data-candidate]");
+  if (!item) return;
+  state.candidateId = item.dataset.candidate;
+  const candidate = currentCandidates().find((entry) => entry.candidate_id === state.candidateId);
+  if (candidate) els.player.currentTime = candidate.window_start_ms / 1000;
+  render();
+};
+els.rangeList.onclick = (event) => {
+  const item = event.target.closest("[data-range]");
+  if (!item) return;
+  state.rangeId = item.dataset.range;
+  const range = currentRanges().find((entry) => entry.range_id === state.rangeId);
+  if (range) els.player.currentTime = range.start_ms / 1000;
+  render();
+};
+document.querySelector(".label-actions").onclick = (event) => {
+  const button = event.target.closest("[data-label]");
+  if (button) labelCurrent(button.dataset.label);
+};
+els.backupBox.onclick = async (event) => {
+  const button = event.target.closest("[data-backup]");
+  if (!button) return;
+  state.data = await api("/api/backup/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ backup_id: button.dataset.backup }),
+  });
+  render();
+};
+els.timeline.onmousedown = (event) => {
+  state.dragStartX = event.offsetX;
+};
+els.timeline.onmouseup = async (event) => {
+  if (state.dragStartX == null || !els.player.duration) return;
+  const durationMs = els.player.duration * 1000;
+  const startMs = (Math.min(state.dragStartX, event.offsetX) / els.timeline.clientWidth) * durationMs;
+  const endMs = (Math.max(state.dragStartX, event.offsetX) / els.timeline.clientWidth) * durationMs;
+  state.dragStartX = null;
+  if (endMs - startMs < 80) {
+    els.player.currentTime = startMs / 1000;
+    return;
+  }
+  await saveRange(startMs, endMs);
+};
+
+window.addEventListener("keydown", (event) => {
+  if (["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  const videos = state.data?.library?.videos || [];
+  const candidates = currentCandidates();
+  const videoIndex = videos.findIndex((item) => item.source_id === state.sourceId);
+  const candidateIndex = candidates.findIndex((item) => item.candidate_id === state.candidateId);
+  if (event.key === "d" || event.key === "D") labelCurrent("baseball_swing");
+  if (event.key === "a" || event.key === "A") labelCurrent("other");
+  if (event.key === "s" || event.key === "S") labelCurrent("skip");
+  if (event.key === "ArrowRight" && candidateIndex < candidates.length - 1) {
+    state.candidateId = candidates[candidateIndex + 1].candidate_id;
+    render();
+  }
+  if (event.key === "ArrowLeft" && candidateIndex > 0) {
+    state.candidateId = candidates[candidateIndex - 1].candidate_id;
+    render();
+  }
+  if (event.key === "]" && videoIndex < videos.length - 1) {
+    state.sourceId = videos[videoIndex + 1].source_id;
+    state.candidateId = null;
+    render();
+  }
+  if (event.key === "[" && videoIndex > 0) {
+    state.sourceId = videos[videoIndex - 1].source_id;
+    state.candidateId = null;
+    render();
+  }
+  if (event.key === "i" || event.key === "I") document.getElementById("markStartBtn").click();
+  if (event.key === "o" || event.key === "O") document.getElementById("markEndBtn").click();
+});
+
+refresh();
+setInterval(refresh, 1500);
+requestAnimationFrame(drawOverlay);

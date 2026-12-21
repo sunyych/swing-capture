@@ -6,12 +6,17 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 from pathlib import Path
 from typing import List
 
 import numpy as np
 import tensorflow as tf
 from sklearn.model_selection import train_test_split
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from train_swing_csv_classifier import (
     extract_window_features,
@@ -26,6 +31,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--review-dir", type=Path, required=True)
     parser.add_argument("--labels-json", type=Path, required=True)
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        help="Optional manifest path. Defaults to <review-dir>/manifest.json.",
+    )
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -43,7 +53,12 @@ def main() -> None:
     args = parse_args()
     review_dir = args.review_dir.expanduser().resolve()
     labels = json.loads(args.labels_json.expanduser().resolve().read_text(encoding="utf-8"))
-    manifest = json.loads((review_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_path = (
+        args.manifest.expanduser().resolve()
+        if args.manifest
+        else review_dir / "manifest.json"
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     features: List[List[float]] = []
     targets: List[str] = []

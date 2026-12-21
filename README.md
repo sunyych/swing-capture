@@ -11,6 +11,16 @@ SwingCapture 是一个围绕挥棒采集、姿态提取、网页标注和模型�
 - detector 训练脚本
 - 小型教练模型训练脚本
 
+## 电脑端训练台
+
+在这台电脑上导入 MP4、提取骨架、标注 swing、训练并写回 App 模型：
+
+```bash
+python scripts/launch_train_studio.py --open-browser
+```
+
+默认读取 `D:\Photos\Swing-Capture`，浏览器打开 `http://127.0.0.1:8765`。如果 8765 已被占用，启动脚本会改用下一个空闲端口，并打印实际地址。姿态提取使用 `.venv-pose`，TFLite 训练使用 `.venv-tf`。
+
 ## 训练文档
 
 如果你现在要从一批短视频开始，完整训练 swing detector 和教练模型，直接看这份文档：
