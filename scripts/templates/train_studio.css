@@ -99,18 +99,24 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .badge.extracting, .badge.pending { background: rgba(251, 191, 36, 0.12); color: var(--warn); }
 .player-wrap {
   position: relative;
+  display: flex;
+  justify-content: center;
+  align-items: center;
   background: #000;
   border-radius: 14px;
   overflow: hidden;
+  min-height: 240px;
 }
-video, canvas {
+video {
   display: block;
-  width: 100%;
-  aspect-ratio: 16 / 9;
+  max-width: 100%;
+  max-height: min(70vh, 820px);
+  width: auto;
+  height: auto;
+  background: #000;
 }
 canvas {
   position: absolute;
-  inset: 0;
   pointer-events: none;
 }
 .timeline-wrap { margin-top: 12px; }

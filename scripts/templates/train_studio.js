@@ -4,6 +4,8 @@ const state = {
   candidateId: null,
   rangeId: null,
   pose: null,
+  poseSource: null,
+  poseLoading: null,
   markStartMs: null,
   dragStartX: null,
 };
@@ -26,6 +28,7 @@ const els = {
   trainLogs: document.getElementById("trainLogs"),
   backupBox: document.getElementById("backupBox"),
   markHint: document.getElementById("markHint"),
+  swingCount: document.getElementById("swingCount"),
 };
 
 const CONNECTIONS = [
@@ -90,6 +93,9 @@ function render() {
   `).join("") || `<div class="hint">没有找到 MP4。</div>`;
 
   els.currentTitle.textContent = video ? video.name : "选择一段视频";
+  els.swingCount.textContent = video
+    ? `这段已有 ${video.candidate_count || 0} 个自动候选、${video.range_count || 0} 段手标 swing。一段视频可以有多次挥棒。`
+    : "一段视频可以包含多次 swing。";
   els.timelineComplete.checked = Boolean(video?.timeline_complete);
   els.timelineComplete.disabled = !video || video.status !== "ready";
 
@@ -113,6 +119,13 @@ function render() {
   renderTimeline();
   if (video && els.player.dataset.source !== video.source_id) {
     loadVideo(video);
+  } else if (
+    video &&
+    video.status === "ready" &&
+    state.poseSource !== video.source_id &&
+    state.poseLoading !== video.source_id
+  ) {
+    loadPose(video);
   }
 }
 
@@ -132,7 +145,7 @@ function renderCandidates() {
     const label = labels[item.candidate_id]?.label || "未标注";
     return `
       <div class="candidate-item ${item.candidate_id === state.candidateId ? "active" : ""}" data-candidate="${item.candidate_id}">
-        <div class="name">${item.candidate_id.split("_candidate_").pop()}</div>
+        <div class="name">第 ${Number(item.source_candidate_index) || "?"} 次</div>
         <div class="meta">${Math.round(item.window_start_ms)} - ${Math.round(item.window_end_ms)} ms</div>
         <span class="badge">${label}</span>
       </div>
@@ -141,11 +154,11 @@ function renderCandidates() {
 }
 
 function renderRanges() {
-  els.rangeList.innerHTML = currentRanges().map((item) => `
+  els.rangeList.innerHTML = currentRanges().map((item, index) => `
     <div class="range-item ${item.range_id === state.rangeId ? "active" : ""}" data-range="${item.range_id}">
-      swing ${Math.round(item.start_ms)} - ${Math.round(item.end_ms)} ms
+      第 ${index + 1} 次 swing · ${Math.round(item.start_ms)} - ${Math.round(item.end_ms)} ms
     </div>
-  `).join("") || `<div class="hint">还没有时间轴 swing 区间。</div>`;
+  `).join("") || `<div class="hint">还没有手标 swing。拖时间轴或用 I/O 可以连续添加多次。</div>`;
 }
 
 function renderTimeline() {
@@ -172,11 +185,25 @@ async function loadVideo(video) {
   els.player.dataset.source = video.source_id;
   els.player.src = `/api/video/${video.source_id}`;
   state.pose = null;
+  state.poseSource = null;
   if (video.status === "ready") {
-    try {
-      state.pose = await api(`/api/pose/${video.source_id}`);
-    } catch (error) {
-      showBanner(error.message);
+    await loadPose(video);
+  }
+}
+
+async function loadPose(video) {
+  state.poseLoading = video.source_id;
+  try {
+    const pose = await api(`/api/pose/${video.source_id}`);
+    if (state.sourceId === video.source_id) {
+      state.pose = pose;
+      state.poseSource = video.source_id;
+    }
+  } catch (error) {
+    showBanner(error.message);
+  } finally {
+    if (state.poseLoading === video.source_id) {
+      state.poseLoading = null;
     }
   }
 }
@@ -196,38 +223,89 @@ function nearestFrame(timestampMs) {
   return best;
 }
 
+function displayPoint(point) {
+  const frameSize = state.pose?.frame_size || {};
+  const frameWidth = Number(frameSize.width) || 0;
+  const frameHeight = Number(frameSize.height) || 0;
+  const videoWidth = els.player.videoWidth || 0;
+  const videoHeight = els.player.videoHeight || 0;
+  let x = point.x;
+  let y = point.y;
+  const poseIsLandscape = frameWidth > frameHeight;
+  const videoIsPortrait = videoHeight > videoWidth;
+  if (!state.pose?.rotation_applied && poseIsLandscape && videoIsPortrait) {
+    x = 1 - point.y;
+    y = point.x;
+  }
+  return { x, y };
+}
+
+function videoContentRect(video) {
+  const boxWidth = video.clientWidth;
+  const boxHeight = video.clientHeight;
+  const mediaWidth = video.videoWidth || boxWidth;
+  const mediaHeight = video.videoHeight || boxHeight;
+  if (!boxWidth || !boxHeight || !mediaWidth || !mediaHeight) {
+    return { x: 0, y: 0, width: boxWidth, height: boxHeight };
+  }
+  const scale = Math.min(boxWidth / mediaWidth, boxHeight / mediaHeight);
+  const width = mediaWidth * scale;
+  const height = mediaHeight * scale;
+  return {
+    x: (boxWidth - width) / 2,
+    y: (boxHeight - height) / 2,
+    width,
+    height,
+  };
+}
+
 function drawOverlay() {
   const canvas = els.overlay;
   const video = els.player;
-  const width = video.clientWidth;
-  const height = video.clientHeight;
-  if (!width || !height) {
+  const boxWidth = video.clientWidth;
+  const boxHeight = video.clientHeight;
+  if (!boxWidth || !boxHeight) {
     requestAnimationFrame(drawOverlay);
     return;
   }
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
+  canvas.style.left = `${video.offsetLeft}px`;
+  canvas.style.top = `${video.offsetTop}px`;
+  canvas.style.width = `${boxWidth}px`;
+  canvas.style.height = `${boxHeight}px`;
+  if (canvas.width !== boxWidth || canvas.height !== boxHeight) {
+    canvas.width = boxWidth;
+    canvas.height = boxHeight;
   }
   const ctx = canvas.getContext("2d");
-  ctx.clearRect(0, 0, width, height);
+  ctx.clearRect(0, 0, boxWidth, boxHeight);
+  const content = videoContentRect(video);
   const frame = nearestFrame(video.currentTime * 1000);
-  if (frame?.landmarks) {
+  if (frame?.landmarks && content.width && content.height) {
     ctx.strokeStyle = "#2dd4bf";
     ctx.fillStyle = "#fbbf24";
     ctx.lineWidth = 2;
+    const xy = (point) => {
+      const mapped = displayPoint(point);
+      return {
+        x: content.x + mapped.x * content.width,
+        y: content.y + mapped.y * content.height,
+      };
+    };
     for (const [a, b] of CONNECTIONS) {
       const pa = frame.landmarks[a];
       const pb = frame.landmarks[b];
       if (!pa || !pb) continue;
+      const start = xy(pa);
+      const end = xy(pb);
       ctx.beginPath();
-      ctx.moveTo(pa.x * width, pa.y * height);
-      ctx.lineTo(pb.x * width, pb.y * height);
+      ctx.moveTo(start.x, start.y);
+      ctx.lineTo(end.x, end.y);
       ctx.stroke();
     }
     for (const point of Object.values(frame.landmarks)) {
+      const mapped = xy(point);
       ctx.beginPath();
-      ctx.arc(point.x * width, point.y * height, 3, 0, Math.PI * 2);
+      ctx.arc(mapped.x, mapped.y, 3, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -268,7 +346,8 @@ async function saveRange(startMs, endMs) {
     body: JSON.stringify({ source_id: state.sourceId, start_ms: startMs, end_ms: endMs }),
   });
   state.markStartMs = null;
-  els.markHint.textContent = "区间已保存。可继续标下一段 swing。";
+  const count = currentRanges().length;
+  els.markHint.textContent = `已保存第 ${count} 次 swing。可以继续标下一次。`;
   render();
 }
 

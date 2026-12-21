@@ -150,10 +150,26 @@ def extract_pose_from_video(
     if not capture.isOpened():
         raise SystemExit(f"Unable to open video: {video_path}")
 
+    rotation_deg = 0.0
+    if hasattr(cv2, "CAP_PROP_ORIENTATION_META"):
+        rotation_deg = float(capture.get(cv2.CAP_PROP_ORIENTATION_META) or 0.0)
+    if hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+        capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+
     fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
     frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     frame_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     frame_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    manual_rotate = 0
+    probe_ok, probe_frame = capture.read()
+    if probe_ok:
+        manual_rotate = manual_rotation_degrees(probe_frame, rotation_deg)
+        if manual_rotate in {90, 270}:
+            frame_width, frame_height = frame_height, frame_width
+        elif manual_rotate == 0 and probe_frame.shape[1] and probe_frame.shape[0]:
+            frame_width = int(probe_frame.shape[1])
+            frame_height = int(probe_frame.shape[0])
+        capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
     overlay_writer = None
     if save_overlay:
@@ -192,6 +208,8 @@ def extract_pose_from_video(
             ok, frame_bgr = capture.read()
             if not ok:
                 break
+            if manual_rotate:
+                frame_bgr = rotate_frame(frame_bgr, manual_rotate)
 
             read_idx += 1
             progress.tick(read_idx)
@@ -266,6 +284,8 @@ def extract_pose_from_video(
         "fps": fps,
         "frame_count": frame_count,
         "frame_size": {"width": frame_width, "height": frame_height},
+        "rotation_deg": rotation_deg,
+        "rotation_applied": True,
         "processed_frames": len(frames),
         "landmarks": list(UPPER_BODY_LANDMARKS.keys()),
         "frames": frames,
@@ -302,6 +322,29 @@ def main() -> None:
         save_overlay=args.save_overlay,
         smooth_window=args.smooth_window,
     )
+
+
+def manual_rotation_degrees(frame: cv2.typing.MatLike, rotation_deg: float) -> int:
+    rot = int(round(rotation_deg)) % 360
+    if rot not in {90, 180, 270}:
+        return 0
+    height, width = frame.shape[:2]
+    if rot == 180:
+        return 180
+    # OpenCV already applied the display rotation when the frame is upright.
+    if width > height:
+        return rot
+    return 0
+
+
+def rotate_frame(frame: cv2.typing.MatLike, rotation_deg: int) -> cv2.typing.MatLike:
+    if rotation_deg == 90:
+        return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    if rotation_deg == 270:
+        return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    if rotation_deg == 180:
+        return cv2.rotate(frame, cv2.ROTATE_180)
+    return frame
 
 
 def convert_landmarks(

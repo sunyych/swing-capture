@@ -486,6 +486,7 @@ class TrainStudio:
             source_name=video["name"],
             source_video=Path(video["path"]),
             features_csv=features_csv,
+            max_candidates=None,
         )
         manifest = load_json(
             self.manifest_path,

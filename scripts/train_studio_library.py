@@ -126,7 +126,14 @@ def save_json(path: Path, payload) -> None:
 def pose_outputs_ready(pose_dir: Path, source_id: str) -> bool:
     json_path = pose_dir / f"{source_id}.pose.json"
     csv_path = pose_dir / f"{source_id}.features.csv"
-    return json_path.exists() and csv_path.exists() and csv_path.stat().st_size > 0
+    if not (json_path.exists() and csv_path.exists() and csv_path.stat().st_size > 0):
+        return False
+    try:
+        with json_path.open("r", encoding="utf-8") as handle:
+            head = handle.read(4096)
+    except OSError:
+        return False
+    return '"rotation_applied": true' in head
 
 
 def fingerprint_matches(stored: Optional[dict], current: dict) -> bool:

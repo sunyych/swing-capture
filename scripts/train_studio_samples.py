@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import shutil
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -55,6 +56,13 @@ def slice_rows(rows: Sequence[dict], start_ms: float, end_ms: float) -> List[dic
     ]
 
 
+def candidate_limit_for_duration_ms(duration_ms: float) -> int:
+    seconds = max(0.0, float(duration_ms)) / 1000.0
+    if seconds <= 0:
+        return 24
+    return max(24, min(400, math.ceil(seconds / 3.0)))
+
+
 def build_pose_candidates(
     *,
     review_dir: Path,
@@ -66,12 +74,14 @@ def build_pose_candidates(
     post_roll_ms: int = 1200,
     peak_threshold: float = 1.8,
     cooldown_ms: int = 700,
-    max_candidates: int = 24,
+    max_candidates: Optional[int] = None,
     top_k_if_empty: int = 8,
 ) -> List[dict]:
     rows = read_csv(features_csv)
     if not rows:
         return []
+    if max_candidates is None:
+        max_candidates = candidate_limit_for_duration_ms(float(rows[-1]["timestamp_ms"]))
     scored_rows = score_rows(rows)
     peak_rows = detect_peaks(
         scored_rows,

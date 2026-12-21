@@ -112,7 +112,7 @@ After a video has pose outputs, generate candidate windows with the existing pea
 - post-roll 1200 ms
 - peak threshold 1.8
 - cooldown 700 ms
-- max 24 candidates per video
+- candidate limit grows with duration: at least 24, about one per 3 seconds, capped at 400, so a long video can keep multiple swings
 - if no peak, keep top 8 windows
 
 Each candidate stores `source_id`, `candidate_id`, `window_start_ms`, `window_end_ms`, and a CSV path. The studio plays the original video and seeks to the candidate window. It does not cut a second MP4 clip, so the 5.6 GB file is not duplicated. Candidate CSV slices are still written, because training reads those rows.

@@ -6,7 +6,11 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from train_studio_library import build_library_entries, scan_mp4s  # noqa: E402
+from train_studio_library import (  # noqa: E402
+    build_library_entries,
+    pose_outputs_ready,
+    scan_mp4s,
+)
 
 
 class TrainStudioLibraryTests(unittest.TestCase):
@@ -31,6 +35,20 @@ class TrainStudioLibraryTests(unittest.TestCase):
             self.assertFalse(entries[0]["is_duplicate"])
             self.assertTrue(entries[1]["is_duplicate"])
             self.assertEqual(entries[1]["duplicate_of"], entries[0]["source_id"])
+
+    def test_pose_ready_requires_applied_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            folder = Path(raw)
+            source_id = "clip"
+            (folder / f"{source_id}.features.csv").write_text("timestamp_ms\n0\n", encoding="utf-8")
+            pose = folder / f"{source_id}.pose.json"
+            pose.write_text('{"frame_size": {"width": 1280, "height": 720}}', encoding="utf-8")
+            self.assertFalse(pose_outputs_ready(folder, source_id))
+            pose.write_text(
+                '{\n  "rotation_applied": true,\n  "frames": []\n}\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(pose_outputs_ready(folder, source_id))
 
 
 if __name__ == "__main__":

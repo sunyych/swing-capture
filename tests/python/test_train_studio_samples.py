@@ -11,6 +11,7 @@ from train_studio_samples import (  # noqa: E402
     apply_timeline_overlap_prelabels,
     backup_assets,
     build_pose_candidates,
+    candidate_limit_for_duration_ms,
     collect_training_samples,
     dedup_training_windows,
     materialize_timeline_candidates,
@@ -179,6 +180,11 @@ class TrainStudioSampleTests(unittest.TestCase):
                 labels={candidates[0]["candidate_id"]: {"label": "other"}},
             )
             self.assertEqual(summary["sample_count"], 1)
+
+    def test_long_video_keeps_more_than_one_swing_candidate(self) -> None:
+        self.assertEqual(candidate_limit_for_duration_ms(4_000), 24)
+        self.assertGreater(candidate_limit_for_duration_ms(43 * 60 * 1000), 24)
+        self.assertLessEqual(candidate_limit_for_duration_ms(3 * 60 * 60 * 1000), 400)
 
 
 if __name__ == "__main__":

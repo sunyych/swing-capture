@@ -32,10 +32,13 @@
       </aside>
       <section class="panel stage">
         <div class="stage-head">
-          <h2 id="currentTitle">选择一段视频</h2>
+          <div>
+            <h2 id="currentTitle">选择一段视频</h2>
+            <p id="swingCount" class="hint">一段视频可以包含多次 swing。</p>
+          </div>
           <label class="complete-toggle">
             <input id="timelineComplete" type="checkbox" />
-            这段时间轴已看完
+            这段里的 swing 都标完了
           </label>
         </div>
         <div class="player-wrap">
@@ -48,13 +51,14 @@
             <button id="markStartBtn" type="button">标记开始 (I)</button>
             <button id="markEndBtn" type="button">标记结束 (O)</button>
             <button id="deleteRangeBtn" type="button">删除选中区间</button>
-            <span id="markHint" class="hint">先标开始，再标结束。也可在时间轴上拖选。</span>
+            <span id="markHint" class="hint">每次 swing 单独拖选或用 I/O 标一段。标完可以继续下一次。</span>
           </div>
         </div>
         <div id="rangeList" class="range-list"></div>
       </section>
       <aside class="panel candidates">
-        <h2>候选片段</h2>
+        <h2>候选挥棒</h2>
+        <p class="hint">自动找出的多次挥棒。每段单独标 Swing、Other 或 Skip。</p>
         <div id="candidateList" class="candidate-list"></div>
         <div class="label-actions">
           <button data-label="baseball_swing" type="button">Swing (D)</button>
