@@ -8,10 +8,15 @@ const state = {
   poseLoading: null,
   markStartMs: null,
   dragStartX: null,
+  stopAtMs: null,
   candidateFilter: "all",
   audioScanStatus: "",
   requestedSourceId: new URLSearchParams(window.location.search).get("source"),
   requestedFilter: new URLSearchParams(window.location.search).get("filter"),
+  labeling: false,
+  reviewComplete: false,
+  pendingSeekHandler: null,
+  initialCandidateSeekPending: false,
 };
 
 const els = {
@@ -94,6 +99,14 @@ function render() {
       : videos[0].source_id;
     state.candidateFilter = state.requestedFilter === "audio" ? "audio" : "all";
     document.querySelectorAll(".candidate-filters [data-filter]").forEach((item) => item.classList.toggle("active", item.dataset.filter === state.candidateFilter));
+    const labels = data.labels || {};
+    const firstUnreviewed = visibleCandidates().find((item) => !labels[item.candidate_id]);
+    if (firstUnreviewed) state.candidateId = firstUnreviewed.candidate_id;
+    else if (visibleCandidates().length) {
+      state.candidateId = visibleCandidates()[0].candidate_id;
+      state.reviewComplete = true;
+    }
+    state.initialCandidateSeekPending = Boolean(state.candidateId);
   }
   const video = currentVideo();
   els.libraryHint.textContent = data.library.video_dir_exists
@@ -131,6 +144,7 @@ function render() {
   `).join("");
 
   renderCandidates();
+  if (state.reviewComplete) showBanner("当前视频和筛选下的候选已全部标注。可手动选择候选重播，或切换视频/筛选。");
   renderRanges();
   renderTimeline();
   if (video && els.player.dataset.source !== video.source_id) {
@@ -211,6 +225,17 @@ function blockHtml(startMs, endMs, duration, kind) {
 async function loadVideo(video) {
   els.player.dataset.source = video.source_id;
   els.player.src = `/api/video/${video.source_id}`;
+  if (state.initialCandidateSeekPending) {
+    const sourceId = video.source_id;
+    const seekInitialCandidate = () => {
+      if (state.sourceId !== sourceId || !state.initialCandidateSeekPending) return;
+      const candidate = currentCandidates().find((item) => item.candidate_id === state.candidateId);
+      if (candidate) els.player.currentTime = candidate.window_start_ms / 1000;
+      state.initialCandidateSeekPending = false;
+      els.player.removeEventListener("loadedmetadata", seekInitialCandidate);
+    };
+    els.player.addEventListener("loadedmetadata", seekInitialCandidate);
+  }
   state.pose = null;
   state.poseSource = null;
   if (video.status === "ready") {
@@ -341,6 +366,7 @@ function drawOverlay() {
 }
 
 async function refresh() {
+  if (state.labeling) return;
   try {
     state.data = await api("/api/state");
     showBanner("");
@@ -351,18 +377,41 @@ async function refresh() {
 }
 
 async function labelCurrent(label) {
+  if (state.labeling || state.reviewComplete) return;
   const candidates = visibleCandidates();
   if (!candidates.some((item) => item.candidate_id === state.candidateId)) return;
-  state.data = await api("/api/labels", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ candidate_id: state.candidateId, label }),
-  });
-  const index = candidates.findIndex((item) => item.candidate_id === state.candidateId);
-  if (index >= 0 && index < candidates.length - 1) {
-    state.candidateId = candidates[index + 1].candidate_id;
+  const sourceId = state.sourceId;
+  const currentId = state.candidateId;
+  const filter = state.candidateFilter;
+  state.labeling = true;
+  try {
+    const result = await api("/api/labels", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ candidate_id: currentId, label }),
+    });
+    if (state.sourceId !== sourceId || state.candidateFilter !== filter) return;
+    state.data = result;
+    const labels = result.labels || {};
+    const ordered = visibleCandidates();
+    const startIndex = ordered.findIndex((item) => item.candidate_id === currentId);
+    const next = ordered.slice(startIndex + 1).concat(ordered.slice(0, startIndex + 1))
+      .find((item) => !labels[item.candidate_id]);
+    state.reviewComplete = !next;
+    if (next) {
+      state.candidateId = next.candidate_id;
+    } else {
+      state.candidateId = currentId;
+      state.stopAtMs = null;
+      els.player.pause();
+    }
+    render();
+    if (next) playCandidate(next);
+  } catch (error) {
+    showBanner(`标注保存失败：${error.message}`);
+  } finally {
+    state.labeling = false;
   }
-  render();
 }
 
 async function saveRange(startMs, endMs) {
@@ -453,6 +502,7 @@ els.videoList.onclick = async (event) => {
   const item = event.target.closest("[data-source]");
   if (!item) return;
   state.sourceId = item.dataset.source;
+  state.reviewComplete = false;
   state.audioScanStatus = "";
   state.candidateId = null;
   state.rangeId = null;
@@ -462,12 +512,50 @@ els.videoList.onclick = async (event) => {
   }
   render();
 };
+function playCandidate(candidate) {
+  const player = els.player;
+  const start = candidate.window_start_ms / 1000;
+  state.stopAtMs = candidate.window_end_ms;
+  const startPlayback = () => {
+    if (!Number.isFinite(player.duration) || start >= player.duration) {
+      state.stopAtMs = null;
+      return;
+    }
+    const playPromise = player.play();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch((error) => {
+        showBanner(`无法自动播放：${error.message}`);
+      });
+    }
+  };
+  if (state.pendingSeekHandler) player.removeEventListener("seeked", state.pendingSeekHandler);
+  state.pendingSeekHandler = null;
+  if (Math.abs(player.currentTime - start) < 0.05) {
+    startPlayback();
+    return;
+  }
+  state.pendingSeekHandler = () => {
+    state.pendingSeekHandler = null;
+    startPlayback();
+  };
+  player.addEventListener("seeked", state.pendingSeekHandler, { once: true });
+  player.currentTime = start;
+}
+
+els.player.addEventListener("timeupdate", () => {
+  if (state.stopAtMs == null) return;
+  if (els.player.currentTime * 1000 >= state.stopAtMs) {
+    state.stopAtMs = null;
+    els.player.pause();
+  }
+});
 els.candidateList.onclick = (event) => {
   const item = event.target.closest("[data-candidate]");
   if (!item) return;
   state.candidateId = item.dataset.candidate;
+  state.reviewComplete = false;
   const candidate = currentCandidates().find((entry) => entry.candidate_id === state.candidateId);
-  if (candidate) els.player.currentTime = candidate.window_start_ms / 1000;
+  if (candidate) playCandidate(candidate);
   render();
 };
 els.rangeList.onclick = (event) => {
@@ -486,6 +574,7 @@ document.querySelector(".candidate-filters").onclick = (event) => {
   const button = event.target.closest("[data-filter]");
   if (!button) return;
   state.candidateFilter = button.dataset.filter;
+  state.reviewComplete = false;
   document.querySelectorAll(".candidate-filters [data-filter]").forEach((item) => item.classList.toggle("active", item === button));
   if (!visibleCandidates().some((item) => item.candidate_id === state.candidateId)) state.candidateId = visibleCandidates()[0]?.candidate_id || null;
   renderCandidates();
@@ -517,11 +606,18 @@ els.timeline.onmouseup = async (event) => {
 };
 
 window.addEventListener("keydown", (event) => {
-  if (["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (["INPUT", "TEXTAREA"].includes(document.activeElement.tagName) || event.ctrlKey || event.metaKey || event.altKey) return;
   const videos = state.data?.library?.videos || [];
   const candidates = visibleCandidates();
   const videoIndex = videos.findIndex((item) => item.source_id === state.sourceId);
   const candidateIndex = candidates.findIndex((item) => item.candidate_id === state.candidateId);
+  if (event.repeat) return;
+  if (event.code === "Space") {
+    event.preventDefault();
+    const selected = visibleCandidates().find((item) => item.candidate_id === state.candidateId);
+    if (selected) playCandidate(selected);
+    return;
+  }
   if (event.key === "d" || event.key === "D") labelCurrent("baseball_swing");
   if (event.key === "a" || event.key === "A") labelCurrent("other");
   if (event.key === "s" || event.key === "S") labelCurrent("skip");
@@ -536,11 +632,13 @@ window.addEventListener("keydown", (event) => {
   }
   if (event.key === "]" && videoIndex < videos.length - 1) {
     state.sourceId = videos[videoIndex + 1].source_id;
+    state.reviewComplete = false;
     state.candidateId = null;
     render();
   }
   if (event.key === "[" && videoIndex > 0) {
     state.sourceId = videos[videoIndex - 1].source_id;
+    state.reviewComplete = false;
     state.candidateId = null;
     render();
   }
