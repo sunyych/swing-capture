@@ -546,6 +546,14 @@ class TrainStudio:
             if generated:
                 kept_audio = list(annotated)
                 for candidate in generated:
+                    prior = next((saved for saved in old if saved.get("candidate_id") == candidate.get("candidate_id")), None)
+                    if prior is None:
+                        prior = next((saved for saved in old
+                                      if abs(float(candidate["audio_peak_ms"]) - float(saved["audio_peak_ms"])) < 1.0), None)
+                    if prior:
+                        for key in ("rgb_score", "review_origin"):
+                            if key in prior:
+                                candidate[key] = prior[key]
                     if any(abs(float(candidate["audio_peak_ms"]) - float(saved["audio_peak_ms"])) < 4400
                            for saved in kept_audio):
                         continue

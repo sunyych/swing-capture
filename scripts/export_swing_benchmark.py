@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -13,10 +14,14 @@ from compare_swing_inputs import load_samples
 from swing_rgb_features import extract_rgb_features
 
 
-def export(review_dir: Path, output_path: Path) -> dict:
+def export(review_dir: Path, output_path: Path, *, model_reviewed: bool = False) -> dict:
     samples = [item for item in load_samples(review_dir) if item.get("audio_peak_ms") is not None]
+    if model_reviewed:
+        samples = [item for item in load_samples(review_dir)
+                   if item.get("rgb_score") is not None and math.isfinite(float(item["rgb_score"]))]
     if not samples:
-        raise ValueError("No human-reviewed audio candidates")
+        reason = "No human-labelled candidates with finite rgb_score" if model_reviewed else "No human-reviewed audio candidates"
+        raise ValueError(reason)
     rows = []
     labels = []
     for sample in samples:
@@ -63,8 +68,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--review-dir", type=Path, default=Path("artifacts/review/train_studio"))
     parser.add_argument("--output", type=Path, default=Path("artifacts/comparison/bench-input.bin"))
+    parser.add_argument("--model-reviewed", action="store_true",
+                        help="fit from human-labelled candidates with finite rgb_score, including visual hits")
     args = parser.parse_args()
-    print(json.dumps(export(args.review_dir, args.output), indent=2))
+    print(json.dumps(export(args.review_dir, args.output, model_reviewed=args.model_reviewed), indent=2))
 
 
 if __name__ == "__main__":

@@ -80,9 +80,9 @@ function currentCandidates() {
 
 function visibleCandidates() {
   const candidates = currentCandidates();
-  return state.candidateFilter === "audio"
-    ? candidates.filter((item) => Number.isFinite(item.audio_peak_ms))
-    : candidates;
+  if (state.candidateFilter === "audio") return candidates.filter((item) => Number.isFinite(item.audio_peak_ms));
+  if (state.candidateFilter === "model") return candidates.filter((item) => Number.isFinite(item.rgb_score)).sort((a, b) => a.window_start_ms - b.window_start_ms);
+  return candidates;
 }
 
 function currentRanges() {
@@ -97,7 +97,7 @@ function render() {
     state.sourceId = videos.some((item) => item.source_id === state.requestedSourceId)
       ? state.requestedSourceId
       : videos[0].source_id;
-    state.candidateFilter = state.requestedFilter === "audio" ? "audio" : "all";
+    state.candidateFilter = ["audio", "model"].includes(state.requestedFilter) ? state.requestedFilter : "all";
     document.querySelectorAll(".candidate-filters [data-filter]").forEach((item) => item.classList.toggle("active", item.dataset.filter === state.candidateFilter));
     const labels = data.labels || {};
     const firstUnreviewed = visibleCandidates().find((item) => !labels[item.candidate_id]);
@@ -167,20 +167,35 @@ function statusText(item) {
   return "等待提取";
 }
 
+function formatTimestampMs(value) {
+  const totalSeconds = Math.max(0, Math.floor(Number(value || 0) / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  return `${String(minutes).padStart(2, "0")}:${String(totalSeconds % 60).padStart(2, "0")}`;
+}
+
 function renderCandidates() {
   const labels = state.data.labels || {};
   const candidates = visibleCandidates();
+  const reviewed = candidates.filter((item) => Boolean(labels[item.candidate_id])).length;
+  const actionNames = state.candidateFilter === "model"
+    ? { baseball_swing: "Yes (D/Y)", other: "No (A)", not_complete: "Not Complete (N)", skip: "Skip (S)" }
+    : { baseball_swing: "Swing (D)", other: "Other (A)", not_complete: "Not Complete (N)", skip: "Skip (S)" };
+  document.querySelectorAll(".review-bar [data-label]").forEach((button) => { button.textContent = actionNames[button.dataset.label]; });
+  if (state.candidateFilter === "model") els.swingCount.textContent = `模型复核进度：${reviewed}/${candidates.length} 已标注；预测仅供参考。`;
   if (!state.candidateId && candidates.length) state.candidateId = candidates[0].candidate_id;
   document.querySelectorAll(".review-bar [data-label]").forEach((button) => { button.disabled = !candidates.some((item) => item.candidate_id === state.candidateId); });
   els.audioScanStatus.textContent = state.audioScanStatus || (state.candidateFilter === "audio" && !candidates.length ? "没有音频候选，请扫描有声原视频或切换到全部。" : "");
-  els.candidateList.innerHTML = candidates.map((item) => {
-    const label = labels[item.candidate_id]?.label || "未标注";
+  els.candidateList.innerHTML = candidates.map((item, index) => {
+    const rawLabel = labels[item.candidate_id]?.label;
+    const label = ({ baseball_swing: "Yes", other: "No", not_complete: "Not Complete", skip: "Skip" })[rawLabel] || "未复核";
     const audio = Number.isFinite(item.audio_peak_ms);
+    const model = state.candidateFilter === "model";
     return `
       <div class="candidate-item ${audio ? "audio-candidate" : ""} ${item.candidate_id === state.candidateId ? "active" : ""}" data-candidate="${item.candidate_id}">
-        <div class="name">第 ${Number(item.source_candidate_index) || "?"} 次</div>
-        <div class="meta">${Math.round(item.window_start_ms)} - ${Math.round(item.window_end_ms)} ms</div>
+        <div class="name">第 ${index + 1} 次</div>
+        <div class="meta">${formatTimestampMs(item.window_start_ms)} - ${formatTimestampMs(item.window_end_ms)}</div>
         ${audio ? `<span class="badge audio">音频候选 · 峰值 ${Math.round(item.audio_peak_ms)} ms</span>` : ""}
+        ${model ? `<span class="badge">模型建议：${Number(item.rgb_score) >= 0.5 ? "Yes" : "No"} · 挥棒分数 ${Math.round(Number(item.rgb_score) * 100)}%</span>` : ""}
         <span class="badge">${label}</span>
       </div>
     `;
@@ -204,6 +219,9 @@ function renderTimeline() {
         const left = Math.max(0, Math.min(100, (item.audio_peak_ms / duration) * 100));
         blocks.push(`<div class="block audio-peak" style="left:${left}%;width:1px;height:42px;top:0;background:#fbbf24"></div>`);
       }
+    } else if (state.candidateFilter === "model" && Number.isFinite(item.rgb_score)) {
+      const at = Number.isFinite(item.rgb_peak_ms) ? item.rgb_peak_ms : (item.window_start_ms + item.window_end_ms) / 2;
+      if (duration > 0) blocks.push(`<div class="block model-point" style="left:${Math.max(0, Math.min(100, (at / duration) * 100))}%;width:1px;height:42px;top:0;background:#a78bfa"></div>`);
     } else {
       blocks.push(blockHtml(item.window_start_ms, item.window_end_ms, duration, "candidate"));
     }
@@ -576,8 +594,14 @@ document.querySelector(".candidate-filters").onclick = (event) => {
   state.candidateFilter = button.dataset.filter;
   state.reviewComplete = false;
   document.querySelectorAll(".candidate-filters [data-filter]").forEach((item) => item.classList.toggle("active", item === button));
-  if (!visibleCandidates().some((item) => item.candidate_id === state.candidateId)) state.candidateId = visibleCandidates()[0]?.candidate_id || null;
+  const candidates = visibleCandidates();
+  const next = candidates.find((item) => !state.data.labels?.[item.candidate_id]);
+  state.candidateId = next?.candidate_id || candidates[0]?.candidate_id || null;
+  state.reviewComplete = Boolean(candidates.length && !next);
+  state.initialCandidateSeekPending = Boolean(next);
   renderCandidates();
+  renderTimeline();
+  if (next && els.player.dataset.source === state.sourceId) els.player.currentTime = next.window_start_ms / 1000;
 };
 els.backupBox.onclick = async (event) => {
   const button = event.target.closest("[data-backup]");
@@ -619,6 +643,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (event.key === "d" || event.key === "D") labelCurrent("baseball_swing");
+  if (state.candidateFilter === "model" && (event.key === "y" || event.key === "Y")) labelCurrent("baseball_swing");
   if (event.key === "a" || event.key === "A") labelCurrent("other");
   if (event.key === "s" || event.key === "S") labelCurrent("skip");
   if (event.key === "n" || event.key === "N") labelCurrent("not_complete");
