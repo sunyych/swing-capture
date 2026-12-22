@@ -187,15 +187,23 @@ function renderCandidates() {
   els.audioScanStatus.textContent = state.audioScanStatus || (state.candidateFilter === "audio" && !candidates.length ? "没有音频候选，请扫描有声原视频或切换到全部。" : "");
   els.candidateList.innerHTML = candidates.map((item, index) => {
     const rawLabel = labels[item.candidate_id]?.label;
-    const label = ({ baseball_swing: "Yes", other: "No", not_complete: "Not Complete", skip: "Skip" })[rawLabel] || "未复核";
+    const labelText = ({ baseball_swing: "Yes", other: "No", not_complete: "Not Complete", skip: "Skip" })[rawLabel] || "未复核";
+    const automatic = labels[item.candidate_id]?.labelSource === "timeline_complete";
+    const label = automatic ? `${labelText}（自动填入）` : labelText;
     const audio = Number.isFinite(item.audio_peak_ms);
     const model = state.candidateFilter === "model";
+    const suggestionName = (value) => (value === "baseball_swing" ? "Yes" : "No");
+    const holdout = item.holdout_test
+      ? `<span class="badge">31:06 后测试 · 原图建议：${suggestionName(item.holdout_rgb_suggestion)} ${Math.round(Number(item.holdout_rgb_score) * 100)}%</span>
+        <span class="badge">骨架建议：${item.holdout_pose_suggestion ? suggestionName(item.holdout_pose_suggestion) : "无"} ${Number.isFinite(item.holdout_pose_score) ? Math.round(Number(item.holdout_pose_score) * 100) + "%" : ""}</span>`
+      : "";
     return `
       <div class="candidate-item ${audio ? "audio-candidate" : ""} ${item.candidate_id === state.candidateId ? "active" : ""}" data-candidate="${item.candidate_id}">
         <div class="name">第 ${index + 1} 次</div>
         <div class="meta">${formatTimestampMs(item.window_start_ms)} - ${formatTimestampMs(item.window_end_ms)}</div>
         ${audio ? `<span class="badge audio">音频候选 · 峰值 ${Math.round(item.audio_peak_ms)} ms</span>` : ""}
-        ${model ? `<span class="badge">模型建议：${Number(item.rgb_score) >= 0.5 ? "Yes" : "No"} · 挥棒分数 ${Math.round(Number(item.rgb_score) * 100)}%</span>` : ""}
+        ${model && !item.holdout_test ? `<span class="badge">模型建议：${Number(item.rgb_score) >= 0.5 ? "Yes" : "No"} · 挥棒分数 ${Math.round(Number(item.rgb_score) * 100)}%</span>` : ""}
+        ${holdout}
         <span class="badge">${label}</span>
       </div>
     `;
