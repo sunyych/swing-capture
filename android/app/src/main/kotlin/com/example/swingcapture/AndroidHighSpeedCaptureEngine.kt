@@ -65,8 +65,8 @@ internal data class CaptureProfile(
 
 internal fun captureProfilePriority(): List<CaptureProfile> {
     return listOf(
-        CaptureProfile(width = 1920, height = 1080, fps = 120),
         CaptureProfile(width = 1280, height = 720, fps = 120),
+        CaptureProfile(width = 1920, height = 1080, fps = 120),
         CaptureProfile(width = 1920, height = 1080, fps = 60),
         CaptureProfile(width = 1280, height = 720, fps = 60),
         CaptureProfile(width = 1920, height = 1080, fps = 30),
@@ -484,7 +484,17 @@ class AndroidHighSpeedCaptureEngine(
                 switchCamera(result)
                 return true
             }
+            "selectWindow" -> {
+                try {
+                    selectWindow(call)
+                    result.success(null)
+                } catch (error: Exception) {
+                    result.error("framing", error.message, null)
+                }
+                return true
+            }
             "setZoomRatio" -> {
+                clearFraming()
                 val ratio = (call.arguments as? Number)?.toFloat() ?: 1f
                 setZoomRatio(ratio)
                 result.success(null)
@@ -837,11 +847,123 @@ class AndroidHighSpeedCaptureEngine(
         }
     }
 
+    private var motionResumeAt = 0L
+    private val frameGuard = WindowFrameGuard()
+    private var window: SubjectWindow? = null
+    private var lock: SubjectLock? = null
+    private var crop: Rect? = null
+    private var activeBounds: Rect? = null
+    private var revision = 0L
+    private var confirmedAt = 0L
+    private var framingMessage = ""
+    val following get() = lock != null
+    val framingRevision get() = revision
+
+    private fun framingState(message: String) {
+        if (message == framingMessage) return
+        framingMessage = message
+        emit("Framing", mapOf("message" to message, "active" to (window != null)))
+    }
+
+    private fun clearFraming(message: String = "") {
+        revision++
+        window = null
+        lock = null
+        crop = null
+        activeBounds = null
+        framingState(message)
+    }
+
+    private fun restoreWide(message: String) {
+        clearFraming(message)
+        motionDetector.reset()
+        motionResumeAt = android.os.SystemClock.elapsedRealtime() + 220
+        if (captureRunning) setZoomRatio(1f)
+    }
+
+    private fun selectWindow(call: MethodCall) {
+        if (call.argument<Boolean>("reset") == true) {
+            restoreWide("")
+            return
+        }
+        val config = activeConfig
+        require(captureRunning && config != null && config.targetFps == 120 &&
+            config.size == Size(1280,720)) { "需要先启动 720p 120fps 缓冲" }
+        require(config.facing == CameraCharacteristics.LENS_FACING_BACK &&
+            displayRotationDegrees() == 0 && config.orientationHintDegrees in listOf(90,270)) {
+            "请使用竖屏后摄"
+        }
+        require(window == null && abs(requestedZoomRatio-1f) < .001f) { "请先恢复全景" }
+        val manager = activity.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val c = manager.getCameraCharacteristics(config.cameraId)
+        require(c.get(CameraCharacteristics.SCALER_CROPPING_TYPE) ==
+            CameraCharacteristics.SCALER_CROPPING_TYPE_FREEFORM) { "此镜头仅支持居中裁切，已保留全景" }
+        val bounds = requireNotNull(c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE))
+        val selected = SubjectWindow.bounded(
+            requireNotNull(call.argument<Double>("x")),
+            requireNotNull(call.argument<Double>("y")),
+            requireNotNull(call.argument<Double>("fraction")),
+        )
+        require(selected.fraction * (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f) >= 1) {
+            "选区太小，请放大选框"
+        }
+        frameGuard.reset()
+        activeBounds = bounds
+        lock = if (call.argument<Boolean>("follow") == true) SubjectLock() else null
+        moveWindow(selected)
+    }
+
+    private fun moveWindow(next: SubjectWindow) {
+        val config = activeConfig ?: return
+        val a = activeBounds ?: return
+        val box = next.sensorBox(a.width(), a.height(), config.orientationHintDegrees)
+        crop = Rect(a.left+box[0], a.top+box[1], a.left+box[2], a.top+box[3])
+        val initial = window == null
+        window = next
+        if (initial) framingState("等待相机确认")
+        motionDetector.reset()
+        confirmedAt = 0
+        val requestId = ++revision
+        refreshRequests()
+        mainHandler.postDelayed({
+            if (revision == requestId && confirmedAt == 0L)
+                restoreWide("未确认高速裁切，已请求恢复全景")
+        }, 1200)
+    }
+
+    private fun confirmWindow(requestId: Long, result: TotalCaptureResult) {
+        val expected = crop ?: return
+        if (requestId != revision || confirmedAt != 0L) return
+        val actual = result.get(android.hardware.camera2.CaptureResult.SCALER_CROP_REGION) ?: return
+        if (abs(actual.left-expected.left) > 12 || abs(actual.top-expected.top) > 12 ||
+            abs(actual.right-expected.right) > 12 || abs(actual.bottom-expected.bottom) > 12) return
+        confirmedAt = android.os.SystemClock.elapsedRealtime()
+        motionResumeAt = confirmedAt + 90
+        framingState(lock?.status ?: "固定选区")
+    }
+
+    internal fun observeSubject(requestId: Long, torso: Torso?) {
+        val tracker = lock ?: return
+        val current = window ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (revision != requestId || confirmedAt == 0L || now-confirmedAt < 90) return
+        val next = tracker.update(current, torso, now)
+        framingState(tracker.status)
+        if (next != current) moveWindow(next)
+    }
+
     private fun setZoomRatio(ratio: Float) {
         val cameraId = activeConfig?.cameraId ?: activePreviewConfig?.cameraId
         val facing = activeConfig?.facing ?: activePreviewConfig?.facing
         val zoomRange = cameraId?.let(::camera2ZoomRange) ?: Pair(1f, 1f)
         requestedZoomRatio = ratio.coerceIn(zoomRange.first, zoomRange.second)
+        refreshRequests()
+        if (cameraId != null) {
+            sendCameraState(cameraId, facing)
+        }
+    }
+
+    private fun refreshRequests() {
         val device = cameraDevice
         val preview = previewSurface
         val config = activeConfig
@@ -873,9 +995,6 @@ class AndroidHighSpeedCaptureEngine(
                 startPreviewRepeating(device, session, activePreviewConfig!!, preview)
             }
         }
-        if (cameraId != null) {
-            sendCameraState(cameraId, facing)
-        }
     }
 
     private fun applyZoom(builder: CaptureRequest.Builder, cameraId: String) {
@@ -883,6 +1002,10 @@ class AndroidHighSpeedCaptureEngine(
         val characteristics = try {
             manager.getCameraCharacteristics(cameraId)
         } catch (_: Exception) {
+            return
+        }
+        crop?.let {
+            builder.set(CaptureRequest.SCALER_CROP_REGION, it)
             return
         }
         val activeArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
@@ -1274,6 +1397,7 @@ class AndroidHighSpeedCaptureEngine(
         encoderSurface: Surface,
     ) {
         val generation = sessionGeneration
+        val requestId = revision
         try {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
             builder.addTarget(previewSurface)
@@ -1313,6 +1437,7 @@ class AndroidHighSpeedCaptureEngine(
                         ) {
                             return
                         }
+                        confirmWindow(requestId, result)
                         markCaptureStarted(config)
                     }
 
@@ -1329,6 +1454,11 @@ class AndroidHighSpeedCaptureEngine(
                         }
                         val message = "High-speed capture failed: " +
                             "reason=${failure.reason}, frame=${failure.frameNumber}."
+                        if (requestId != revision) return
+                        if (window != null) {
+                            restoreWide("裁切失败，已请求恢复全景")
+                            return
+                        }
                         if (!captureRunning) {
                             failCandidate(message)
                         } else {
@@ -1339,6 +1469,10 @@ class AndroidHighSpeedCaptureEngine(
                 mainHandler,
             )
         } catch (error: Exception) {
+            if (window != null) {
+                restoreWide("高速裁切不可用，已请求恢复全景")
+                return
+            }
             failCandidate(error.message ?: "Unable to start high-speed repeating burst.")
         }
     }
@@ -1351,6 +1485,7 @@ class AndroidHighSpeedCaptureEngine(
         encoderSurface: Surface,
     ) {
         val generation = sessionGeneration
+        val requestId = revision
         try {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
             builder.addTarget(previewSurface)
@@ -1382,6 +1517,7 @@ class AndroidHighSpeedCaptureEngine(
                         ) {
                             return
                         }
+                        confirmWindow(requestId, result)
                         markCaptureStarted(config)
                     }
 
@@ -1399,6 +1535,11 @@ class AndroidHighSpeedCaptureEngine(
                         }
                         val message = "Standard Camera2 capture failed: " +
                             "reason=${failure.reason}, frame=${failure.frameNumber}."
+                        if (requestId != revision) return
+                        if (window != null) {
+                            restoreWide("裁切失败，已请求恢复全景")
+                            return
+                        }
                         if (!captureRunning) {
                             failCandidate(message)
                         } else {
@@ -1409,6 +1550,10 @@ class AndroidHighSpeedCaptureEngine(
                 mainHandler,
             )
         } catch (error: Exception) {
+            if (window != null) {
+                restoreWide("高速裁切不可用，已请求恢复全景")
+                return
+            }
             failCandidate(error.message ?: "Unable to start standard Camera2 repeating request.")
         }
     }
@@ -1516,6 +1661,7 @@ class AndroidHighSpeedCaptureEngine(
         keepCameraDevice: Boolean = false,
     ) {
         cancelPendingPreviewCaptureRestart()
+        clearFraming()
         val wasActive = captureRunning || captureStarting
         val shouldResumePreview =
             resumePreview && previewRequested && !externalOwnerSuspended && previewView != null
@@ -1677,7 +1823,8 @@ class AndroidHighSpeedCaptureEngine(
     }
 
     private fun sampleMotionFrame() {
-        if (roomMode) return
+        if (roomMode || (window != null && confirmedAt == 0L) ||
+            android.os.SystemClock.elapsedRealtime() < motionResumeAt) return
         val view = previewView ?: return
         if (!captureRunning || !isPreviewFrameAvailable) {
             return
@@ -2033,6 +2180,10 @@ class AndroidHighSpeedCaptureEngine(
         val config = activeConfig
         val targetFps = config?.targetFps ?: 120
         val metrics = rollingBuffer.metrics()
+        if (window != null && captureRunning &&
+            frameGuard.shouldRestore(metrics.durationUs, metrics.achievedFps, android.os.SystemClock.elapsedRealtime())) {
+            restoreWide("帧率偏低，已请求恢复全景")
+        }
         val bufferWindowMs = rollingSeconds * 1000
         emit(
             "buffer_state",

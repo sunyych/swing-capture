@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../core/models/capture_settings.dart';
 
 const Set<String> _nativeHighSpeedEventTypes = {
+  'Framing',
   'CameraReady',
   'CaptureStarted',
   'CaptureStopped',
@@ -892,6 +893,19 @@ class CapturePlatformChannel {
     }
     return _methodChannel.invokeMethod<Map<dynamic, dynamic>>('switchCamera');
   }
+
+  Future<void> selectWindow({
+    double? x,
+    double? y,
+    double? fraction,
+    bool follow = false,
+  }) => _methodChannel.invokeMethod<void>('selectWindow', {
+    'reset': fraction == null,
+    'x': x,
+    'y': y,
+    'fraction': fraction,
+    'follow': follow,
+  });
 
   Future<void> setZoomRatio(double ratio) async {
     if (!_useNativeEvents) {

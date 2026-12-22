@@ -144,6 +144,7 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "saveClip" -> saveClip(call, result)
+                "selectWindow",
                 "getCapabilities",
                 "startCapture",
                 "stopCapture",

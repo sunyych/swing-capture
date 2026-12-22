@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../../../app/providers.dart';
+import '../widgets/subject_window_picker.dart';
 import '../../../../room/controller.dart';
 import '../../../../l10n/app_l10n.dart';
 import '../../../../l10n/app_localizations.dart';
@@ -147,6 +148,38 @@ class _CapturePageState extends ConsumerState<CapturePage>
   DateTime? _captureLockedUntil;
   String? _activeSessionId;
   int _sessionClipCount = 0;
+
+  bool _choosingWindow = false;
+  bool _windowActive = false;
+  String _framing = '';
+
+  Future<void> _setWindow([
+    Offset? center,
+    double? fraction,
+    bool follow = false,
+  ]) async {
+    setState(() => _choosingWindow = false);
+    try {
+      await _capturePlatformChannel.selectWindow(
+        x: center?.dx,
+        y: center?.dy,
+        fraction: fraction,
+        follow: follow,
+      );
+    } on PlatformException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error.message ?? '无法调整取景')),
+        );
+      }
+    }
+  }
+
+  Future<void> _chooseWindow() async {
+    if (_windowActive) return _setWindow();
+    if (_zoom != null && (_zoom! - 1).abs() > .001) await _applyZoom(1);
+    if (mounted) setState(() => _choosingWindow = true);
+  }
 
   double? _minZoom;
   double? _maxZoom;
@@ -607,6 +640,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
       case NativeHighSpeedEvent():
         final notifier = ref.read(captureControllerProvider.notifier);
         switch (event.name) {
+          case 'Framing':
+            setState(() {
+              _windowActive = event.payload['active'] == true;
+              _framing = event.payload['message'] as String? ?? '';
+            });
           case 'CameraReady':
             setState(() => _nativePreviewReady = true);
           case 'CaptureStarted':
@@ -625,6 +663,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
             );
           case 'CaptureStopped':
             setState(() {
+              _choosingWindow = _windowActive = false;
+              _framing = '';
               _lastBufferSegmentRecording = false;
               _lastBufferSegmentStarting = false;
             });
@@ -1693,6 +1733,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   void _onPreviewScaleStart(ScaleStartDetails details) {
+    if (_windowActive || _choosingWindow) {
+      _scaleGestureStartZoom = null;
+      return;
+    }
     if (!_zoomSupported) {
       return;
     }
@@ -3307,6 +3351,25 @@ class _CapturePageState extends ConsumerState<CapturePage>
                       : _startDatasetSession,
                 ),
               ),
+              if (Platform.isAndroid && _lastBufferSegmentRecording == true)
+                Positioned(
+                  top: 72, left: 12, right: 12,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: FilledButton.tonalIcon(
+                      onPressed: _chooseWindow,
+                      icon: Icon(_windowActive ? Icons.zoom_out_map : Icons.crop_free),
+                      label: Text(_windowActive
+                          ? '$_framing · 全景'
+                          : (_framing.isEmpty ? '选区 / 跟随' : '$_framing · 重选')),
+                    ),
+                  ),
+                ),
+              if (_choosingWindow)
+                SubjectWindowPicker(
+                  cancel: () => setState(() => _choosingWindow = false),
+                  select: _setWindow,
+                ),
               if (showCaptureDot)
                 const Positioned(
                   left: 16,

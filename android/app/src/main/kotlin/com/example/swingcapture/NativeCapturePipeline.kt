@@ -88,6 +88,7 @@ internal fun isCamera2OwnedCaptureMethod(method: String): Boolean {
     return method == "startPreview" ||
         method == "stopPreview" ||
         method == "switchCamera" ||
+        method == "selectWindow" ||
         method == "setZoomRatio" ||
         method == "getCapabilities" ||
         method == "startCapture" ||
@@ -799,7 +800,7 @@ class NativeCapturePipeline(
                         lastRenderedPreviewTexture = surface
                         androidHighSpeedCaptureEngine.onPreviewFrameAvailable(surface)
                     }
-                    if (detectionEnabled) {
+                    if (detectionEnabled || androidHighSpeedCaptureEngine.following) {
                         val frameTime = clock.accept(surface.timestamp, System.currentTimeMillis()) ?: return
                         previewSampler.offer {
                             sampleHighSpeedPreviewPoseFrame(surface, frameTime)
@@ -2400,13 +2401,14 @@ class NativeCapturePipeline(
         frameTime: Long,
     ) {
         val view = previewView
-        if (!detectionEnabled || isProcessingPose || view == null ||
+        if ((!detectionEnabled && !androidHighSpeedCaptureEngine.following) || isProcessingPose || view == null ||
             view.surfaceTexture !== surface || !view.isAvailable ||
             (!currentHighSpeedSegmentActive && !androidHighSpeedCaptureEngine.isPreviewActive)
         ) {
             previewSampler.complete()
             return
         }
+        val requestId = androidHighSpeedCaptureEngine.framingRevision
         val bitmap = view.poseBitmap()
         if (bitmap == null) {
             previewSampler.complete()
@@ -2424,6 +2426,10 @@ class NativeCapturePipeline(
             poseDetector.process(InputImage.fromBitmap(bitmap, rotation))
                 .addOnCompleteListener(mainExecutor) { task ->
                     try {
+                        if (androidHighSpeedCaptureEngine.following && previewView?.surfaceTexture === surface) {
+                            val sample = if (task.isSuccessful && rotation == 0) task.result.torso(bitmap) else null
+                            androidHighSpeedCaptureEngine.observeSubject(requestId, sample)
+                        }
                         if (detectionEnabled && previewView?.surfaceTexture === surface) {
                             if (task.isSuccessful) {
                                 if (debugSelfTestActive) debugSelfTestPoseResults++

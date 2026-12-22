@@ -10,8 +10,8 @@ class AndroidHighSpeedCaptureEngineTest {
     fun captureProfilesFollowRequiredFallbackOrder() {
         assertEquals(
             listOf(
-                CaptureProfile(1920, 1080, 120),
                 CaptureProfile(1280, 720, 120),
+                CaptureProfile(1920, 1080, 120),
                 CaptureProfile(1920, 1080, 60),
                 CaptureProfile(1280, 720, 60),
                 CaptureProfile(1920, 1080, 30),
@@ -29,6 +29,7 @@ class AndroidHighSpeedCaptureEngineTest {
             "stopBuffering",
             "saveBufferedClip",
             "switchCamera",
+            "selectWindow",
             "setZoomRatio",
         ).forEach { method ->
             assertTrue("$method must bypass CameraX", isCamera2OwnedCaptureMethod(method))
