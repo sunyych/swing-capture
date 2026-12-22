@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../app/providers.dart';
 import '../../../../core/models/capture_settings.dart';
+import '../../../../l10n/app_localizations.dart';
 import '../../../capture/domain/patterns/capture_model_catalog.dart';
 
 class SettingsPage extends ConsumerWidget {
@@ -10,6 +11,7 @@ class SettingsPage extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context);
     final asyncSettings = ref.watch(settingsControllerProvider);
     final controller = ref.read(settingsControllerProvider.notifier);
 
@@ -19,7 +21,8 @@ class SettingsPage extends ConsumerWidget {
           settings: settings,
           onChanged: controller.updateSettings,
         ),
-        error: (error, _) => Center(child: Text('Failed: $error')),
+        error: (error, _) =>
+            Center(child: Text(l10n.failedWithError('$error'))),
         loading: () => const Center(child: CircularProgressIndicator()),
       ),
     );
@@ -34,14 +37,18 @@ class _SettingsView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     return Padding(
       padding: const EdgeInsets.all(16),
       child: ListView(
         children: [
-          Text('Settings', style: Theme.of(context).textTheme.headlineMedium),
+          Text(
+            l10n.settingsTitle,
+            style: Theme.of(context).textTheme.headlineMedium,
+          ),
           const SizedBox(height: 8),
           Text(
-            'Choose the live capture model, then tune timing and overlay behavior.',
+            l10n.settingsSubtitle,
             style: Theme.of(
               context,
             ).textTheme.bodyMedium?.copyWith(color: Colors.white70),
@@ -49,67 +56,31 @@ class _SettingsView extends StatelessWidget {
           const SizedBox(height: 16),
           _CaptureModelCard(settings: settings, onChanged: onChanged),
           const SizedBox(height: 16),
-          _SliderCard(
-            label: 'Pre-roll seconds',
-            valueLabel: settings.preRollSeconds.toStringAsFixed(1),
-            value: settings.preRollSeconds,
-            min: 1,
-            max: 4,
-            onChanged: (value) =>
-                onChanged(settings.copyWith(preRollSeconds: value)),
-          ),
-          _SliderCard(
-            label: 'Post-roll seconds',
-            valueLabel: settings.postRollSeconds.toStringAsFixed(1),
-            value: settings.postRollSeconds,
-            min: 1,
-            max: 4,
-            onChanged: (value) =>
-                onChanged(settings.copyWith(postRollSeconds: value)),
-          ),
-          _SliderCard(
-            label: 'Swing cooldown (ms)',
-            valueLabel: settings.swingCooldownMs.toString(),
-            value: settings.swingCooldownMs.toDouble(),
-            min: 500,
-            max: 4000,
-            divisions: 14,
-            onChanged: (value) =>
-                onChanged(settings.copyWith(swingCooldownMs: value.round())),
-          ),
           SwitchListTile.adaptive(
             value: settings.showDebugSkeleton,
-            title: const Text('Show debug skeleton'),
-            subtitle: const Text(
-              'Displays detector landmarks and future bounding boxes.',
-            ),
+            title: Text(l10n.showDebugSkeleton),
+            subtitle: Text(l10n.showDebugSkeletonSubtitle),
             onChanged: (value) =>
                 onChanged(settings.copyWith(showDebugSkeleton: value)),
           ),
           SwitchListTile.adaptive(
             value: settings.autoRecordOnReady,
-            title: const Text('Auto detection'),
-            subtitle: const Text(
-              'When on, SwingCapture uses the selected model to capture automatically. When off, capture stays manual and only saves when you trigger it on the Capture screen.',
-            ),
+            title: Text(l10n.autoDetection),
+            subtitle: Text(l10n.autoDetectionSubtitle),
             onChanged: (value) =>
                 onChanged(settings.copyWith(autoRecordOnReady: value)),
           ),
           SwitchListTile.adaptive(
             value: settings.autoSaveToGallery,
-            title: const Text('Auto-save to gallery'),
-            subtitle: const Text(
-              'When the native export pipeline is ready, clips go to the SwingCapture album.',
-            ),
+            title: Text(l10n.autoSaveToGallery),
+            subtitle: Text(l10n.autoSaveToGallerySubtitle),
             onChanged: (value) =>
                 onChanged(settings.copyWith(autoSaveToGallery: value)),
           ),
-          const Card(
+          Card(
             child: Padding(
-              padding: EdgeInsets.all(16),
-              child: Text(
-                'Model names include the release date in YYYYMMDD format. On Android, volume keys can still fire capture while you are on Capture.',
-              ),
+              padding: const EdgeInsets.all(16),
+              child: Text(l10n.settingsFooterNote),
             ),
           ),
         ],
@@ -126,6 +97,7 @@ class _CaptureModelCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final models = CaptureModelCatalog.all();
     final selectedModel = CaptureModelCatalog.resolve(settings.captureModelId);
 
@@ -136,12 +108,12 @@ class _CaptureModelCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Capture TF model',
+              l10n.captureTfModel,
               style: Theme.of(context).textTheme.titleMedium,
             ),
             const SizedBox(height: 8),
             Text(
-              'Pick the live trigger model version used during capture.',
+              l10n.captureTfModelSubtitle,
               style: Theme.of(
                 context,
               ).textTheme.bodyMedium?.copyWith(color: Colors.white70),
@@ -149,18 +121,19 @@ class _CaptureModelCard extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               settings.autoRecordOnReady
-                  ? 'The selected model drives automatic swing capture.'
-                  : 'Auto detection is off, so the selected model will wait until you turn it back on.',
+                  ? l10n.modelDrivesAutoCapture
+                  : l10n.autoDetectionOffWaiting,
               style: Theme.of(
                 context,
               ).textTheme.bodySmall?.copyWith(color: Colors.white54),
             ),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
-              value: selectedModel.id,
-              decoration: const InputDecoration(
-                labelText: 'TF model version',
-                border: OutlineInputBorder(),
+              key: ValueKey(selectedModel.id),
+              initialValue: selectedModel.id,
+              decoration: InputDecoration(
+                labelText: l10n.tfModelVersion,
+                border: const OutlineInputBorder(),
               ),
               items: models
                   .map(
@@ -183,54 +156,6 @@ class _CaptureModelCard extends StatelessWidget {
               style: Theme.of(
                 context,
               ).textTheme.bodyMedium?.copyWith(color: Colors.white70),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _SliderCard extends StatelessWidget {
-  const _SliderCard({
-    required this.label,
-    required this.valueLabel,
-    required this.value,
-    required this.min,
-    required this.max,
-    required this.onChanged,
-    this.divisions,
-  });
-
-  final String label;
-  final String valueLabel;
-  final double value;
-  final double min;
-  final double max;
-  final int? divisions;
-  final ValueChanged<double> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(child: Text(label)),
-                Text(valueLabel),
-              ],
-            ),
-            Slider(
-              value: value,
-              min: min,
-              max: max,
-              divisions: divisions,
-              label: valueLabel,
-              onChanged: onChanged,
             ),
           ],
         ),

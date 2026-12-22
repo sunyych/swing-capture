@@ -11,6 +11,7 @@ import '../../../../core/models/action_event.dart';
 import '../../../../core/models/capture_record.dart';
 import '../../../../core/models/capture_settings.dart';
 import '../../../../core/models/detection_state.dart';
+import '../../../../l10n/app_l10n.dart';
 import '../../domain/models/pose_frame.dart';
 import '../../domain/patterns/action_pattern_catalog.dart';
 import '../../domain/patterns/capture_model_catalog.dart';
@@ -28,6 +29,7 @@ class CaptureSessionState {
     this.hasMicrophonePermission = false,
     this.lastMessage,
     this.lastActionEvent,
+    this.lastRtmpSwingId,
   });
 
   final bool isRunning;
@@ -38,7 +40,11 @@ class CaptureSessionState {
   final String? lastMessage;
   final ActionEvent? lastActionEvent;
 
+  /// Matches AMF `swingId` / per-clip RTMP path segment for the latest swing event.
+  final String? lastRtmpSwingId;
+
   static const Object _keepActionEvent = Object();
+  static const Object _keepRtmpSwingId = Object();
 
   CaptureSessionState copyWith({
     bool? isRunning,
@@ -48,6 +54,7 @@ class CaptureSessionState {
     bool? hasMicrophonePermission,
     String? lastMessage,
     Object? lastActionEvent = _keepActionEvent,
+    Object? lastRtmpSwingId = _keepRtmpSwingId,
   }) {
     return CaptureSessionState(
       isRunning: isRunning ?? this.isRunning,
@@ -60,13 +67,16 @@ class CaptureSessionState {
       lastActionEvent: identical(lastActionEvent, _keepActionEvent)
           ? this.lastActionEvent
           : lastActionEvent as ActionEvent?,
+      lastRtmpSwingId: identical(lastRtmpSwingId, _keepRtmpSwingId)
+          ? this.lastRtmpSwingId
+          : lastRtmpSwingId as String?,
     );
   }
 }
 
 /// Orchestrates the capture state machine and keeps Flutter usable before the
 /// native bridge is fully implemented.
-class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
+class CaptureController extends Notifier<CaptureSessionState> {
   final CapturePlatformChannel _channel = const CapturePlatformChannel();
   late List<ActionDetector> _actionDetectors;
   ActionPatternMatcher? _patternMatcher;
@@ -77,6 +87,7 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
   bool _autoDetectionEnabled = true;
   DateTime? _hitterFirstSeenAt;
   DateTime? _lastNoPoseFrameLogAt;
+  Timer? _rtmpSwingEndTimer;
 
   @override
   CaptureSessionState build() {
@@ -85,7 +96,7 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
     ref.keepAlive();
 
     final settings =
-        ref.read(settingsControllerProvider).valueOrNull ??
+        ref.read(settingsControllerProvider).value ??
         CaptureSettings.defaults();
     _configureActionPattern(settings);
 
@@ -93,7 +104,7 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
       _,
       next,
     ) {
-      final s = next.valueOrNull;
+      final s = next.value;
       if (s == null) {
         return;
       }
@@ -121,8 +132,8 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
       hasCameraPermission: hasCameraPermission,
       hasMicrophonePermission: hasMicrophonePermission,
       lastMessage: hasCameraPermission
-          ? 'Camera ready.'
-          : 'Camera permission is required to preview and record.',
+          ? AppL10n.current.cameraReady
+          : AppL10n.current.cameraPermissionRequiredMessage,
     );
   }
 
@@ -130,12 +141,19 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
     if (state.isRunning) return;
 
     final settings =
-        ref.read(settingsControllerProvider).valueOrNull ??
+        ref.read(settingsControllerProvider).value ??
         CaptureSettings.defaults();
 
     try {
       await _channel.startPreview();
       await _channel.startDetection();
+      if (settings.rtmpEnabled && settings.rtmpUrl.trim().isNotEmpty) {
+        await _channel.startRtmpStream(
+          url: settings.rtmpUrl.trim(),
+          idleBitrateBps: AppConstants.rtmpIdleVideoBitrateBps,
+          swingBitrateBps: AppConstants.rtmpSwingVideoBitrateBps,
+        );
+      }
     } on MissingPluginException {
       // Flutter camera preview handles the current MVP.
     } on PlatformException {
@@ -149,10 +167,10 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
         hasHitter: false,
         isBuffering: false,
         showDebugOverlay: settings.showDebugSkeleton,
-        statusText: 'Idle',
+        statusText: AppL10n.current.statusIdle,
         hitterConfidence: 0,
       ),
-      lastMessage: 'Preview started. Monitoring for a hitter.',
+      lastMessage: AppL10n.current.previewStartedMonitoring,
       lastActionEvent: null,
     );
     for (final detector in _actionDetectors) {
@@ -162,7 +180,10 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
   }
 
   Future<void> stopSession() async {
+    _rtmpSwingEndTimer?.cancel();
+    _rtmpSwingEndTimer = null;
     try {
+      await _channel.stopRtmpStream();
       await _channel.stopDetection();
       await _channel.stopPreview();
     } on MissingPluginException {
@@ -177,13 +198,28 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
       detectionState: DetectionState.initial(
         showDebugOverlay: state.detectionState.showDebugOverlay,
       ),
-      lastMessage: 'Capture stopped.',
+      lastMessage: AppL10n.current.captureStopped,
       lastActionEvent: null,
+      lastRtmpSwingId: null,
     );
     for (final detector in _actionDetectors) {
       detector.reset();
     }
     _hitterFirstSeenAt = null;
+  }
+
+  /// Arms the Android native high-speed rolling buffer.
+  Future<void> startNativeRollingBuffer() async {
+    final settings =
+        ref.read(settingsControllerProvider).value ??
+        CaptureSettings.defaults();
+    await _channel.startBuffering(
+      preRollMs: AppConstants.rollingBufferDurationMs,
+      postRollMs: 0,
+      videoFpsMode: androidRollingBufferVideoFpsMode(
+        settings.videoFpsMode,
+      ).wireValue,
+    );
   }
 
   void setRecording(bool isRecording) {
@@ -192,8 +228,8 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
     state = state.copyWith(
       isRecording: isRecording,
       lastMessage: isRecording
-          ? 'Pre-roll buffer is running.'
-          : 'Pre-roll buffer stopped.',
+          ? AppL10n.current.preRollBufferRunning
+          : AppL10n.current.preRollBufferStopped,
     );
   }
 
@@ -208,7 +244,7 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
     state = state.copyWith(
       detectionState: state.detectionState.copyWith(
         stage: DetectionStage.saving,
-        statusText: 'Saving',
+        statusText: AppL10n.current.statusSaving,
       ),
       lastMessage: message,
     );
@@ -228,6 +264,9 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
     }
     final event = _runMockActionDetection();
     final now = DateTime.now();
+    final windowStartAt = now.subtract(
+      const Duration(milliseconds: AppConstants.rollingBufferDurationMs),
+    );
     _applySwingEvent(
       event ??
           ActionEvent(
@@ -235,10 +274,10 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
             category: _patternCategory,
             triggeredAt: now,
             score: 1,
-            preRollMs: 2000,
-            postRollMs: 2000,
-            windowStartAt: now.subtract(const Duration(seconds: 2)),
-            windowEndAt: now.add(const Duration(seconds: 2)),
+            preRollMs: AppConstants.rollingBufferDurationMs,
+            postRollMs: 0,
+            windowStartAt: windowStartAt,
+            windowEndAt: now,
             reason: 'manual trigger',
           ),
     );
@@ -255,9 +294,9 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
         hasHitter: false,
         isBuffering: false,
         hitterConfidence: 0,
-        statusText: 'Idle',
+        statusText: AppL10n.current.statusIdle,
       ),
-      lastMessage: 'Hitter left frame. Returned to idle monitoring.',
+      lastMessage: AppL10n.current.hitterLeftFrameIdle,
       lastActionEvent: null,
     );
     _hitterFirstSeenAt = null;
@@ -312,10 +351,10 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
           hasHitter: false,
           hitterConfidence: completeness,
           isBuffering: false,
-          statusText: 'Idle',
+          statusText: AppL10n.current.statusIdle,
           debugPoints: debugPoints,
         ),
-        lastMessage: 'Monitoring for a hitter.',
+        lastMessage: AppL10n.current.monitoringForHitter,
         lastActionEvent: null,
       );
       _hitterFirstSeenAt = null;
@@ -357,16 +396,16 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
         isBuffering: false,
         statusText: isReady
             ? (_autoDetectionEnabled
-                  ? 'Tracking $_modelName'
-                  : 'Manual rolling buffer')
-            : 'Hitter detected',
+                  ? AppL10n.current.statusTrackingModel(_modelName)
+                  : AppL10n.current.statusManualRollingBuffer)
+            : AppL10n.current.statusHitterDetected,
         debugPoints: debugPoints,
       ),
       lastMessage: isReady
           ? (_autoDetectionEnabled
-                ? 'Pose is stable. $_modelDescription'
-                : 'Auto detection is off. Use the capture control to save from the rolling buffer.')
-          : 'Hitter detected. Holding until pose stabilizes.',
+                ? AppL10n.current.poseStableModelDescription(_modelDescription)
+                : AppL10n.current.autoDetectionOffUseCaptureControl)
+          : AppL10n.current.hitterDetectedStabilizing,
     );
 
     if (!isReady || !_autoDetectionEnabled) {
@@ -390,7 +429,14 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
     double? latitude,
     double? longitude,
     String? locationLabel,
+    String? sessionId,
+    int? clipIndex,
+    CaptureSessionStatus? sessionStatus,
+    String? modelLabel,
+    double? modelConfidence,
+    TrainingLifecycleState trainingState = TrainingLifecycleState.none,
     bool savedToGallery = false,
+    double? videoFps,
   }) async {
     final repository = ref.read(historyRepositoryProvider);
     final existing = await repository.listRecords();
@@ -398,11 +444,13 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
     if (alreadySaved) {
       final hasHitter = state.detectionState.hasHitter;
       state = state.copyWith(
-        lastMessage: 'Duplicate clip ignored (already saved).',
+        lastMessage: AppL10n.current.duplicateClipIgnored,
         detectionState: state.detectionState.copyWith(
           stage: hasHitter ? DetectionStage.ready : DetectionStage.idle,
           isBuffering: false,
-          statusText: hasHitter ? 'Ready' : 'Idle',
+          statusText: hasHitter
+              ? AppL10n.current.statusReady
+              : AppL10n.current.statusIdle,
         ),
         lastActionEvent: null,
       );
@@ -415,11 +463,18 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
       thumbnailPath: thumbnailPath,
       createdAt: DateTime.now(),
       durationMs: durationMs,
-      albumName: AppConstants.swingCaptureAlbum,
+      albumName: AppConstants.motionCaptureAlbum,
+      videoFps: videoFps,
       poseJsonPath: poseJsonPath,
       latitude: latitude,
       longitude: longitude,
       locationLabel: locationLabel,
+      sessionId: sessionId,
+      clipIndex: clipIndex,
+      sessionStatus: sessionStatus,
+      modelLabel: modelLabel,
+      modelConfidence: modelConfidence,
+      trainingState: trainingState,
     );
 
     await repository.saveRecord(record);
@@ -429,14 +484,17 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
     final hasHitter = state.detectionState.hasHitter;
     state = state.copyWith(
       lastMessage: savedToGallery
-          ? 'Recording saved to gallery and local history.'
-          : 'Recording saved to local history.',
+          ? AppL10n.current.recordingSavedGalleryAndHistory
+          : AppL10n.current.recordingSavedLocalHistory,
       detectionState: state.detectionState.copyWith(
         stage: hasHitter ? DetectionStage.ready : DetectionStage.idle,
         isBuffering: false,
-        statusText: hasHitter ? 'Ready' : 'Idle',
+        statusText: hasHitter
+            ? AppL10n.current.statusReady
+            : AppL10n.current.statusIdle,
       ),
       lastActionEvent: null,
+      lastRtmpSwingId: null,
     );
   }
 
@@ -478,6 +536,18 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
     PoseFrame? frame,
     double? completeness,
   }) {
+    final settings = ref.read(settingsControllerProvider).value;
+    final threshold = settings?.autoRecordThreshold ?? 0.7;
+    if (event.score < threshold) {
+      state = state.copyWith(
+        lastMessage: AppL10n.current.ignoredLowConfidenceTrigger(
+          event.score.toStringAsFixed(2),
+          threshold.toStringAsFixed(2),
+        ),
+      );
+      return;
+    }
+
     if (AppConstants.verbosePoseJsonLog) {
       debugPrint(
         '[SwingDetect] '
@@ -505,21 +575,62 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
         'reason=${event.reason}',
       );
     }
+    final swingId = DateTime.now().microsecondsSinceEpoch.toString();
+    final weight = event.score.clamp(0.0, 1.0);
+    const eventPreRollMs = AppConstants.rollingBufferDurationMs;
+    const eventPostRollMs = 0;
+    _rtmpSwingEndTimer?.cancel();
+    unawaited(_channel.setRtmpSwingBitrate(swingActive: true));
+    unawaited(
+      _channel.sendSwingMarker(
+        phase: 'start',
+        swingId: swingId,
+        weight: weight,
+        triggerEpochMs: event.triggeredAt.millisecondsSinceEpoch,
+        preRollMs: eventPreRollMs,
+        postRollMs: eventPostRollMs,
+        score: event.score,
+      ),
+    );
+    final endAt = event.triggeredAt.add(
+      const Duration(milliseconds: eventPostRollMs),
+    );
+    final wait = endAt.difference(DateTime.now());
+    _rtmpSwingEndTimer = Timer(wait.isNegative ? Duration.zero : wait, () {
+      _rtmpSwingEndTimer = null;
+      unawaited(
+        _channel.sendSwingMarker(
+          phase: 'end',
+          swingId: swingId,
+          weight: weight,
+          triggerEpochMs: event.triggeredAt.millisecondsSinceEpoch,
+          preRollMs: eventPreRollMs,
+          postRollMs: eventPostRollMs,
+          score: event.score,
+          endedAtEpochMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      unawaited(_channel.setRtmpSwingBitrate(swingActive: false));
+    });
+
     state = state.copyWith(
       detectionState: state.detectionState.copyWith(
         stage: DetectionStage.swingDetected,
-        statusText: 'Swing detected',
+        statusText: AppL10n.current.statusSwingDetected,
       ),
-      lastMessage:
-          '${event.label} locked. Score ${event.score.toStringAsFixed(2)}.',
+      lastMessage: AppL10n.current.swingLockedWithScore(
+        event.label,
+        event.score.toStringAsFixed(2),
+      ),
       lastActionEvent: event,
+      lastRtmpSwingId: swingId,
     );
   }
 
   void _configureActionPattern(CaptureSettings settings) {
     final cooldown = Duration(milliseconds: settings.swingCooldownMs);
-    final preRollMs = (settings.preRollSeconds * 1000).round();
-    final postRollMs = (settings.postRollSeconds * 1000).round();
+    const preRollMs = AppConstants.rollingBufferDurationMs;
+    const postRollMs = 0;
     _autoDetectionEnabled = settings.autoRecordOnReady;
     final model = CaptureModelCatalog.resolve(settings.captureModelId);
     final definition = ActionPatternCatalog.resolve(
@@ -566,10 +677,10 @@ class CaptureController extends AutoDisposeNotifier<CaptureSessionState> {
         hasHitter: false,
         hitterConfidence: 0,
         isBuffering: false,
-        statusText: 'Idle',
+        statusText: AppL10n.current.statusIdle,
         debugPoints: const <PosePoint>[],
       ),
-      lastMessage: 'Monitoring for a hitter.',
+      lastMessage: AppL10n.current.monitoringForHitter,
       lastActionEvent: null,
     );
     _hitterFirstSeenAt = null;

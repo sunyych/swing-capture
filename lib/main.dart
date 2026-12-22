@@ -10,8 +10,8 @@ Future<void> main() async {
 
   runApp(
     ProviderScope(
-      overrides: bootstrap.overrides,
-      child: const SwingCaptureApp(),
+      overrides: bootstrap.overrides.cast(),
+      child: const MotionCaptureApp(),
     ),
   );
 }

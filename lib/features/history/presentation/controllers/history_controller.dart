@@ -6,6 +6,7 @@ import 'package:gal/gal.dart';
 import '../../../../app/providers.dart';
 import '../../../../core/config/app_constants.dart';
 import '../../../../core/models/capture_record.dart';
+import '../../../../l10n/app_l10n.dart';
 import '../../data/history_media_cleanup.dart';
 
 class CaptureRecordViewModel {
@@ -25,7 +26,7 @@ class HistoryController extends AsyncNotifier<List<CaptureRecordViewModel>> {
   CaptureRecordViewModel _toViewModel(CaptureRecord record) {
     return CaptureRecordViewModel(
       record: record,
-      subtitle: record.locationLabel ?? 'Location unavailable',
+      subtitle: record.locationLabel ?? AppL10n.current.locationUnavailable,
     );
   }
 
@@ -36,7 +37,7 @@ class HistoryController extends AsyncNotifier<List<CaptureRecordViewModel>> {
   }
 
   Future<void> refresh({bool preserveVisibleItems = true}) async {
-    final previous = state.valueOrNull;
+    final previous = state.value;
     if (preserveVisibleItems && previous != null) {
       state = AsyncValue.data(previous);
     } else {
@@ -46,7 +47,7 @@ class HistoryController extends AsyncNotifier<List<CaptureRecordViewModel>> {
   }
 
   Future<void> recordSaved(CaptureRecord record) async {
-    final current = state.valueOrNull;
+    final current = state.value;
     if (current == null) {
       await refresh(preserveVisibleItems: false);
       return;
@@ -57,6 +58,28 @@ class HistoryController extends AsyncNotifier<List<CaptureRecordViewModel>> {
       ...current.where((item) => item.record.id != record.id),
     ]..sort((a, b) => b.record.createdAt.compareTo(a.record.createdAt));
     state = AsyncValue.data(updated);
+  }
+
+  Future<void> updateRecordTagging({
+    required CaptureRecord record,
+    CaptureReviewState? reviewState,
+    String? userTag,
+    CaptureDatasetState? datasetState,
+    String? modelLabel,
+    double? modelConfidence,
+    TrainingLifecycleState? trainingState,
+  }) async {
+    final repository = ref.read(historyRepositoryProvider);
+    final updated = record.copyWith(
+      reviewState: reviewState,
+      userTag: userTag,
+      datasetState: datasetState,
+      modelLabel: modelLabel,
+      modelConfidence: modelConfidence,
+      trainingState: trainingState,
+    );
+    await repository.saveRecord(updated);
+    await refresh();
   }
 
   /// Deletes persisted rows and local video/thumbnail files, then refreshes list state.
@@ -72,7 +95,7 @@ class HistoryController extends AsyncNotifier<List<CaptureRecordViewModel>> {
     await refresh();
   }
 
-  /// Copies clip files into the device photo library ([AppConstants.swingCaptureAlbum]).
+  /// Copies clip files into the device photo library ([AppConstants.motionCaptureAlbum]).
   /// Returns `(saved, skipped)` where `skipped` counts missing files or failed puts.
   Future<(int saved, int skipped)> exportRecordsToGallery(
     List<CaptureRecord> records,
@@ -104,7 +127,7 @@ class HistoryController extends AsyncNotifier<List<CaptureRecordViewModel>> {
       try {
         await Gal.putVideo(
           record.videoPath,
-          album: AppConstants.swingCaptureAlbum,
+          album: AppConstants.motionCaptureAlbum,
         );
         saved++;
       } catch (_) {

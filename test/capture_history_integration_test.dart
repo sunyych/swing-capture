@@ -1,6 +1,8 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:swingcapture/app/providers.dart';
+import 'package:swingcapture/l10n/app_l10n.dart';
+import 'package:swingcapture/l10n/app_localizations_en.dart';
 import 'package:swingcapture/core/models/capture_record.dart';
 import 'package:swingcapture/core/models/capture_settings.dart';
 import 'package:swingcapture/features/history/data/history_repository.dart';
@@ -36,6 +38,7 @@ class _FakeSettingsRepository implements SettingsRepository {
 }
 
 void main() {
+  setUpAll(() => AppL10n.load(AppLocalizationsEn()));
   test('manual capture save persists and refreshes history list', () async {
     final historyRepository = _MemoryHistoryRepository();
     final container = ProviderContainer(
@@ -61,11 +64,13 @@ void main() {
       durationMs: 1800,
       thumbnailPath: '/tmp/test-swing.jpg',
       locationLabel: 'San Diego, CA',
+      videoFps: 59.94,
     );
 
     final items = await container.read(historyControllerProvider.future);
     expect(items, hasLength(1));
     expect(items.first.record.videoPath, '/tmp/test-swing.mp4');
+    expect(items.first.record.videoFps, 59.94);
     expect(items.first.subtitle, 'San Diego, CA');
   });
 

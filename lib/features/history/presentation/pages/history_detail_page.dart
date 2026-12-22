@@ -9,6 +9,8 @@ import '../../../../app/providers.dart';
 import '../../../../core/config/app_constants.dart';
 import '../../../../core/models/capture_record.dart';
 import '../../../../core/utils/formatters.dart';
+import '../../../../l10n/app_localizations.dart';
+import '../../../../platform_channels/capture_platform_channel.dart';
 import '../../domain/services/swing_tflite_inference_service.dart';
 
 class HistoryDetailPage extends ConsumerStatefulWidget {
@@ -32,15 +34,27 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
   late int _currentIndex;
   VideoPlayerController? _videoController;
   int _videoLoadToken = 0;
+  static const CapturePlatformChannel _capturePlatformChannel =
+      CapturePlatformChannel();
   final SwingTfliteInferenceService _inferenceService =
       SwingTfliteInferenceService();
   SwingTfliteInferenceResult? _inferenceResult;
   bool _isInferring = false;
   String? _inferenceMessage;
+  final List<CaptureRecord> _tagUndoStack = <CaptureRecord>[];
 
   CaptureRecord get _currentRecord => _records[_currentIndex];
   bool get _hasPrevious => _currentIndex > 0;
   bool get _hasNext => _currentIndex < _records.length - 1;
+
+  String _displayFileName(String path, String unavailableLabel) {
+    if (path.isEmpty) {
+      return unavailableLabel;
+    }
+    final normalized = path.replaceAll(r'\', '/');
+    final segments = normalized.split('/').where((value) => value.isNotEmpty);
+    return segments.isEmpty ? path : segments.last;
+  }
 
   @override
   void initState() {
@@ -58,7 +72,8 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
             preferredIndex < _records.length
         ? preferredIndex
         : (indexedRecord >= 0 ? indexedRecord : 0);
-    _initializeVideo();
+    unawaited(_initializeVideo());
+    unawaited(_loadMissingVideoFps());
   }
 
   @override
@@ -117,8 +132,44 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
     }
     final shouldContinuePlayback = _videoController?.value.isPlaying ?? false;
     setState(() => _currentIndex = nextIndex);
+    unawaited(_loadMissingVideoFps());
     await _initializeVideo(autoplay: shouldContinuePlayback);
   }
+
+  Future<void> _loadMissingVideoFps() async {
+    final recordIndex = _currentIndex;
+    final record = _records[recordIndex];
+    if (_isValidFps(record.videoFps) || record.videoPath.isEmpty) {
+      return;
+    }
+
+    final metadata = await _safeReadVideoMetadata(record.videoPath);
+    final videoFps = metadata?.frameRate;
+    if (!_isValidFps(videoFps) ||
+        !mounted ||
+        recordIndex >= _records.length ||
+        _records[recordIndex].id != record.id) {
+      return;
+    }
+
+    final updated = _records[recordIndex].copyWith(videoFps: videoFps);
+    setState(() => _records[recordIndex] = updated);
+    await ref.read(historyRepositoryProvider).saveRecord(updated);
+    await ref.read(historyControllerProvider.notifier).recordSaved(updated);
+  }
+
+  Future<NativeVideoMetadataResult?> _safeReadVideoMetadata(
+    String videoPath,
+  ) async {
+    try {
+      return _capturePlatformChannel.readVideoMetadata(videoPath);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  bool _isValidFps(double? fps) =>
+      fps != null && fps > 0 && !fps.isNaN && !fps.isInfinite;
 
   Future<void> _handleHorizontalSwipe(DragEndDetails details) async {
     final velocity = details.primaryVelocity ?? 0;
@@ -126,10 +177,123 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
       return;
     }
     if (velocity < 0) {
-      await _showRecordAt(_currentIndex + 1);
+      await _applyQuickTag(
+        reviewState: CaptureReviewState.rejected,
+        userTag: 'not_action',
+      );
       return;
     }
-    await _showRecordAt(_currentIndex - 1);
+    await _applyQuickTag(
+      reviewState: CaptureReviewState.accepted,
+      userTag: 'action',
+    );
+  }
+
+  Future<void> _handleVerticalSwipe(DragEndDetails details) async {
+    final velocity = details.primaryVelocity ?? 0;
+    if (velocity.abs() < 250) {
+      return;
+    }
+    if (velocity < 0) {
+      await _promptCustomTag();
+      return;
+    }
+    await _undoLastTag();
+  }
+
+  Future<void> _applyQuickTag({
+    required CaptureReviewState reviewState,
+    required String userTag,
+  }) async {
+    final current = _currentRecord;
+    _tagUndoStack.add(current);
+    await ref
+        .read(historyControllerProvider.notifier)
+        .updateRecordTagging(
+          record: current,
+          reviewState: reviewState,
+          userTag: userTag,
+          datasetState: CaptureDatasetState.labeled,
+          trainingState: TrainingLifecycleState.queued,
+        );
+    final refreshed = ref.read(historyControllerProvider).value;
+    if (refreshed != null) {
+      _records
+        ..clear()
+        ..addAll(refreshed.map((item) => item.record));
+    }
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _promptCustomTag() async {
+    final controller = TextEditingController(
+      text: _currentRecord.userTag ?? '',
+    );
+    final tag = await showDialog<String>(
+      context: context,
+      builder: (context) {
+        final dialogL10n = AppLocalizations.of(context);
+        return AlertDialog(
+          title: Text(dialogL10n.addTagTitle),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: InputDecoration(
+              labelText: dialogL10n.tagNameLabel,
+              hintText: dialogL10n.tagNameHint,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: Text(dialogL10n.cancel),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.of(context).pop(controller.text.trim()),
+              child: Text(dialogL10n.save),
+            ),
+          ],
+        );
+      },
+    );
+    controller.dispose();
+    if (tag == null || tag.isEmpty) {
+      return;
+    }
+    await _applyQuickTag(
+      reviewState: CaptureReviewState.needsReview,
+      userTag: tag,
+    );
+  }
+
+  Future<void> _undoLastTag() async {
+    if (_tagUndoStack.isEmpty) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(AppLocalizations.of(context).noTaggingActionToUndo),
+        ),
+      );
+      return;
+    }
+    final previous = _tagUndoStack.removeLast();
+    await ref
+        .read(historyControllerProvider.notifier)
+        .updateRecordTagging(record: previous);
+    final refreshed = ref.read(historyControllerProvider).value;
+    if (refreshed != null) {
+      _records
+        ..clear()
+        ..addAll(refreshed.map((item) => item.record));
+    }
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   Future<void> _deleteCapture() async {
@@ -157,22 +321,25 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
   Future<void> _exportToGallery() async {
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Export to Photos'),
-        content: Text(
-          'Save this clip to the ${AppConstants.swingCaptureAlbum} album?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
+      builder: (context) {
+        final dialogL10n = AppLocalizations.of(context);
+        return AlertDialog(
+          title: Text(dialogL10n.exportToPhotos),
+          content: Text(
+            dialogL10n.exportSingleClipConfirm(AppConstants.motionCaptureAlbum),
           ),
-          FilledButton.tonal(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Export'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(dialogL10n.cancel),
+            ),
+            FilledButton.tonal(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(dialogL10n.export),
+            ),
+          ],
+        );
+      },
     );
 
     if (confirmed != true || !mounted) {
@@ -188,31 +355,33 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
     }
     final saved = result.$1;
     final skipped = result.$2;
+    final l10n = AppLocalizations.of(context);
     messenger.showSnackBar(
       SnackBar(
         content: Text(
           skipped == 0 && saved > 0
-              ? 'Saved to Photos.'
+              ? l10n.savedToPhotos
               : saved == 0
-              ? 'Could not save to Photos.'
-              : 'Saved $saved; could not save $skipped.',
+              ? l10n.couldNotSaveToPhotos
+              : l10n.savedClipsPartial(saved, skipped),
         ),
       ),
     );
   }
 
   Future<void> _runOnDeviceInference() async {
+    final l10n = AppLocalizations.of(context);
     final poseJsonPath = _currentRecord.poseJsonPath;
     if (poseJsonPath == null || poseJsonPath.isEmpty) {
       setState(() {
-        _inferenceMessage = 'No pose JSON available for this clip.';
+        _inferenceMessage = l10n.noPoseJsonAvailable;
       });
       return;
     }
     final poseFile = File(poseJsonPath);
     if (!await poseFile.exists()) {
       setState(() {
-        _inferenceMessage = 'Pose JSON file not found: $poseJsonPath';
+        _inferenceMessage = l10n.poseJsonFileNotFound(poseJsonPath);
       });
       return;
     }
@@ -228,14 +397,29 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
       }
       setState(() {
         _inferenceResult = result;
-        _inferenceMessage = 'On-device inference completed.';
+        _inferenceMessage = AppLocalizations.of(context).onDeviceInferenceCompleted;
       });
+      await ref
+          .read(historyControllerProvider.notifier)
+          .updateRecordTagging(
+            record: _currentRecord,
+            modelLabel: result.label,
+            modelConfidence: result.confidence,
+            trainingState: TrainingLifecycleState.queued,
+          );
+      final refreshed = ref.read(historyControllerProvider).value;
+      if (refreshed != null) {
+        _records
+          ..clear()
+          ..addAll(refreshed.map((item) => item.record));
+      }
     } catch (error) {
       if (!mounted) {
         return;
       }
       setState(() {
-        _inferenceMessage = 'Inference failed: $error';
+        _inferenceMessage =
+            AppLocalizations.of(context).inferenceFailed('$error');
       });
     } finally {
       if (mounted) {
@@ -250,19 +434,23 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
   Widget build(BuildContext context) {
     final controller = _videoController;
     final currentRecord = _currentRecord;
+    final l10n = AppLocalizations.of(context);
 
     return Scaffold(
       appBar: AppBar(
         title: Text(
           _records.length > 1
-              ? 'Capture ${_currentIndex + 1} / ${_records.length}'
-              : 'Capture Detail',
+              ? l10n.captureDetailIndexTitle(
+                  _currentIndex + 1,
+                  _records.length,
+                )
+              : l10n.captureDetailTitle,
         ),
         actions: [
           IconButton(
             onPressed: _exportToGallery,
             icon: const Icon(Icons.save_alt_outlined),
-            tooltip: 'Export to Photos',
+            tooltip: l10n.exportToPhotos,
           ),
           IconButton(
             onPressed: _deleteCapture,
@@ -273,6 +461,7 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
       body: GestureDetector(
         behavior: HitTestBehavior.translucent,
         onHorizontalDragEnd: _handleHorizontalSwipe,
+        onVerticalDragEnd: _handleVerticalSwipe,
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
@@ -311,7 +500,7 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
                                 bottom: 0,
                                 child: _VideoNavButton(
                                   icon: Icons.chevron_left_rounded,
-                                  tooltip: 'Previous video',
+                                  tooltip: l10n.previousVideo,
                                   onPressed: () => unawaited(
                                     _showRecordAt(_currentIndex - 1),
                                   ),
@@ -324,7 +513,7 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
                                 bottom: 0,
                                 child: _VideoNavButton(
                                   icon: Icons.chevron_right_rounded,
-                                  tooltip: 'Next video',
+                                  tooltip: l10n.nextVideo,
                                   onPressed: () => unawaited(
                                     _showRecordAt(_currentIndex + 1),
                                   ),
@@ -332,14 +521,14 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
                               ),
                           ],
                         )
-                      : const Center(child: Text('Video unavailable')),
+                      : Center(child: Text(l10n.videoUnavailable)),
                 ),
               ),
             ),
             const SizedBox(height: 12),
             if (_records.length > 1)
               Text(
-                'Swipe left or right to browse adjacent clips.',
+                l10n.quickTaggingHint,
                 style: Theme.of(
                   context,
                 ).textTheme.bodyMedium?.copyWith(color: Colors.white70),
@@ -359,18 +548,32 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'Duration: ${Formatters.formatDurationMs(currentRecord.durationMs)}',
+                      l10n.durationLabel(
+                        Formatters.formatDurationMs(currentRecord.durationMs),
+                      ),
                     ),
-                    Text('Album: ${currentRecord.albumName}'),
                     Text(
-                      'Location: ${currentRecord.locationLabel ?? 'Unavailable'}',
+                      l10n.frameRateLabel(
+                        Formatters.formatVideoFps(currentRecord.videoFps),
+                      ),
                     ),
-                    Text('Video: ${currentRecord.videoPath}'),
-                    if (currentRecord.poseJsonPath != null &&
-                        currentRecord.poseJsonPath!.isNotEmpty)
-                      Text('Pose JSON: ${currentRecord.poseJsonPath}'),
-                    if (currentRecord.thumbnailPath.isNotEmpty)
-                      Text('Thumbnail: ${currentRecord.thumbnailPath}'),
+                    Text(l10n.albumLabel(currentRecord.albumName)),
+                    Text(
+                      l10n.locationLabel(
+                        currentRecord.locationLabel ?? l10n.unavailable,
+                      ),
+                    ),
+                    Text(
+                      l10n.videoLabel(
+                        _displayFileName(
+                          currentRecord.videoPath,
+                          l10n.unavailable,
+                        ),
+                      ),
+                    ),
+                    Text(l10n.reviewLabel(currentRecord.reviewState.name)),
+                    Text(l10n.datasetLabel(currentRecord.datasetState.name)),
+                    Text(l10n.tagLabel(currentRecord.userTag ?? l10n.none)),
                   ],
                 ),
               ),
@@ -383,7 +586,7 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'On-device Swing Classifier (TFLite)',
+                      l10n.onDeviceSwingClassifierTitle,
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     const SizedBox(height: 8),
@@ -397,24 +600,30 @@ class _HistoryDetailPageState extends ConsumerState<HistoryDetailPage> {
                             )
                           : const Icon(Icons.auto_graph),
                       label: Text(
-                        _isInferring ? 'Running...' : 'Run On-device Inference',
+                        _isInferring
+                            ? l10n.running
+                            : l10n.runOnDeviceInference,
                       ),
                     ),
                     const SizedBox(height: 8),
-                    Text(
-                      'Model path on device: <app-documents>/models/swing_classifier.tflite',
-                    ),
+                    Text(l10n.modelPathOnDevice),
                     if (_inferenceResult != null) ...[
                       const SizedBox(height: 8),
                       Text(
-                        'Predicted label: ${_inferenceResult!.label} '
-                        '(${(_inferenceResult!.confidence * 100).toStringAsFixed(1)}%)',
+                        l10n.predictedLabel(
+                          _inferenceResult!.label,
+                          (_inferenceResult!.confidence * 100)
+                              .toStringAsFixed(1),
+                        ),
                         style: Theme.of(context).textTheme.titleSmall,
                       ),
                       for (final entry
                           in _inferenceResult!.classProbabilities.entries)
                         Text(
-                          '${entry.key}: ${(entry.value * 100).toStringAsFixed(1)}%',
+                          l10n.classProbability(
+                            entry.key,
+                            (entry.value * 100).toStringAsFixed(1),
+                          ),
                         ),
                     ],
                     if (_inferenceMessage != null) ...[

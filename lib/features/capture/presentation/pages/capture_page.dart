@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
@@ -11,21 +12,31 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../../../app/providers.dart';
+import '../widgets/subject_window_picker.dart';
+import '../../../../room/controller.dart';
+import '../../../../l10n/app_l10n.dart';
+import '../../../../l10n/app_localizations.dart';
 import '../../../../core/config/app_constants.dart';
+import '../../../../core/rolling_buffer_clip.dart';
 import '../../../../core/models/action_event.dart';
 import '../../../../core/models/capture_location_metadata.dart';
+import '../../../../core/models/capture_record.dart';
 import '../../../../core/models/capture_settings.dart';
 import '../../../../core/models/detection_state.dart';
 import '../../../../core/services/location_metadata_service.dart';
 import '../../../../core/services/video_thumbnail_service.dart';
+import '../../../../core/utils/formatters.dart';
 import '../../data/pose_clip_json_service.dart';
 import '../../data/pose_detection_service.dart';
+import '../../domain/models/dual_camera_sync.dart';
 import '../../domain/models/pose_frame.dart';
 import '../../domain/patterns/action_pattern_catalog.dart';
 import '../../domain/patterns/capture_model_catalog.dart';
 import '../../../../platform_channels/capture_platform_channel.dart';
+import '../../domain/services/dual_camera_mkv_muxer.dart';
+import '../../domain/services/dual_camera_sync_service.dart';
 import '../controllers/capture_controller.dart';
-import '../widgets/android_native_camera_preview.dart';
+import '../widgets/native_camera_preview.dart';
 
 class CapturePage extends ConsumerStatefulWidget {
   const CapturePage({super.key});
@@ -41,10 +52,77 @@ class _CapturePageState extends ConsumerState<CapturePage>
   static const VideoThumbnailService _videoThumbnailService =
       VideoThumbnailService();
   static const PoseClipJsonService _poseClipJsonService = PoseClipJsonService();
+  static const DualCameraMkvMuxer _dualCameraMkvMuxer = DualCameraMkvMuxer();
   static const Duration _poseBufferLookback = Duration(seconds: 90);
 
   final CapturePlatformChannel _capturePlatformChannel =
       const CapturePlatformChannel();
+  late final DualCameraSyncService _dualCameraSyncService;
+  late final PracticeRoom _room;
+  bool _roomStopped = false;
+
+  bool _roomAllowed() =>
+      mounted &&
+      ref.read(appTabProvider) == 0 &&
+      !_settingsOrDefaults().dualCameraRole.isActive &&
+      !_settingsOrDefaults().rtmpEnabled &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  bool _roomRecording() =>
+      mounted && ref.read(captureControllerProvider).isRecording;
+
+  Future<bool> _roomArm(bool enable) async {
+    if (!_roomAllowed() ||
+        !ref.read(captureControllerProvider).hasCameraPermission) {
+      throw StateError('请在手机授权并保持录像页在前台');
+    }
+    if (_pendingSwingEvent != null || _isFinalizingBufferedClip)
+      throw StateError('正在保存');
+    _roomStopped = !enable;
+    if (!enable) {
+      if (_roomRecording()) await _stopNativeRollingBuffer();
+      return false;
+    }
+    if (!ref.read(captureControllerProvider).isRunning) await _toggleSession();
+    if (_room.peer != null) await _capturePlatformChannel.stopDetection();
+    if (!_roomRecording())
+      await _startNativeRollingBuffer(waitForRecordingSegment: true);
+    return _roomRecording();
+  }
+
+  Future<void> _roomCapture() async {
+    if (!_roomRecording() ||
+        _pendingSwingEvent != null ||
+        _isFinalizingBufferedClip ||
+        _isCaptureLocked() ||
+        (_lastBufferedFrameCount ?? 0) < 2) {
+      throw StateError('缓冲未就绪或正在保存，请稍后再试');
+    }
+    final event = _fallbackSwingEvent();
+    _armCaptureLock(event);
+    _pendingSwingEvent = event;
+    _pendingClipIdOverride = DateTime.now().microsecondsSinceEpoch.toString();
+    final roomHost = _room.host!;
+    final previousCount = roomHost.db.swings.length;
+    await _finalizeBufferedSwing();
+    final swings = roomHost.db.swings;
+    if (swings.length <= previousCount ||
+        swings.values.last['views']['front'] == null) {
+      throw StateError('主机片段未能归档，请检查手机');
+    }
+  }
+
+  Future<void> _showRoom() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => RoomPanel(_room),
+    );
+    if (!_room.active) _roomStopped = false;
+    if (mounted) setState(() {});
+  }
+
   final List<CameraDescription> _cameras = [];
   final PoseDetectionService _poseDetectionService = PoseDetectionService();
 
@@ -57,6 +135,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   bool _isOpeningCamera = false;
   DateTime? _recordingStartedAt;
   ActionEvent? _pendingSwingEvent;
+  String? _pendingClipIdOverride;
   Timer? _autoStopTimer;
   Timer? _captureCooldownTimer;
   Timer? _recordingFrameWatchdog;
@@ -67,62 +146,190 @@ class _CapturePageState extends ConsumerState<CapturePage>
   DateTime? _lastRecordingFrameAt;
   int _recordingFrameCount = 0;
   DateTime? _captureLockedUntil;
+  String? _activeSessionId;
+  int _sessionClipCount = 0;
+
+  bool _choosingWindow = false;
+  bool _windowActive = false;
+  String _framing = '';
+
+  Future<void> _setWindow([
+    Offset? center,
+    double? fraction,
+    bool follow = false,
+  ]) async {
+    setState(() => _choosingWindow = false);
+    try {
+      await _capturePlatformChannel.selectWindow(
+        x: center?.dx,
+        y: center?.dy,
+        fraction: fraction,
+        follow: follow,
+      );
+    } on PlatformException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error.message ?? '无法调整取景')),
+        );
+      }
+    }
+  }
+
+  Future<void> _chooseWindow() async {
+    if (_windowActive) return _setWindow();
+    if (_zoom != null && (_zoom! - 1).abs() > .001) await _applyZoom(1);
+    if (mounted) setState(() => _choosingWindow = true);
+  }
 
   double? _minZoom;
   double? _maxZoom;
   double? _zoom;
   double? _scaleGestureStartZoom;
+  double? _lastBufferTargetFps;
+  int? _lastBufferProfileWidth;
+  int? _lastBufferProfileHeight;
+  int? _lastBufferFrameCapacity;
+  int? _lastBufferDurationMs;
+  int? _lastBufferedFrameCount;
+  int? _lastBufferedDurationMs;
+  int? _lastBufferedBytes;
+  double? _lastBufferAchievedFps;
+  String? _lastBufferFallbackStatus;
+  bool _lastBufferSegmentRecording = false;
+  bool _lastBufferSegmentStarting = false;
   String _nativeLensDirection = 'back';
   bool _nativePreviewReady = false;
+  bool _nativeHighSpeedUnavailable = false;
+  bool _startupBufferStartInFlight = false;
   DateTime? _lastNativePoseHandledAt;
+  Completer<bool>? _nativeBufferStartCompleter;
   final List<PoseFrame> _poseFrameBuffer = <PoseFrame>[];
 
+  static const Set<String> _nativeHighSpeedStopCodes = <String>{
+    'high_speed_required_unavailable',
+    'high_speed_capture_failed',
+  };
   static const EventChannel _volumeKeyChannel = EventChannel(
     'swingcapture/volume_keys',
   );
   StreamSubscription<dynamic>? _volumeKeySubscription;
+  StreamSubscription<DualCameraSyncState>? _dualCameraStateSubscription;
+  StreamSubscription<RemoteSwingTrigger>? _remoteSwingTriggerSubscription;
+  StreamSubscription<RemoteDualCameraClip>? _remoteDualCameraClipSubscription;
   DateTime? _lastHardwareTriggerActionAt;
+  DualCameraSyncState _dualCameraState = DualCameraSyncState.initial();
+  NativeRecordingCapability? _recordingCapability;
+  bool _startupRecordingProfileApplied = false;
+  DualCameraRole? _appliedDualCameraRole;
+  DualCameraTransportMode? _appliedDualCameraTransportMode;
+  int? _appliedDualCameraAdvertisedFps;
+  final Map<String, _LocalDualCameraClip> _localDualCameraClips =
+      <String, _LocalDualCameraClip>{};
+  final Map<String, RemoteDualCameraClip> _remoteDualCameraClips =
+      <String, RemoteDualCameraClip>{};
+  final Map<String, _PendingDualCameraClipUpload>
+  _pendingDualCameraClipUploads = <String, _PendingDualCameraClipUpload>{};
+  final Set<String> _dualCameraMkvInFlight = <String>{};
+  final Set<String> _dualCameraMkvCompleted = <String>{};
 
-  bool get _isCameraReady => _useNativeAndroidPipeline
+  bool get _isCameraReady => _useNativeCapturePipeline
       ? _nativePreviewReady
       : (_cameraController != null && _cameraController!.value.isInitialized);
 
-  bool get _useNativeAndroidPipeline => Platform.isAndroid;
+  bool get _useNativeCapturePipeline => Platform.isAndroid || Platform.isIOS;
+
   static const double _nativePoseAspectRatio = 9 / 16;
 
   bool _autoDetectionEnabled(CaptureSettings settings) {
-    return settings.autoRecordOnReady;
+    return settings.autoRecordOnReady &&
+        settings.dualCameraRole != DualCameraRole.recorder;
   }
 
-  Future<void> _ensureNativeRollingBufferArmed() async {
-    if (!_useNativeAndroidPipeline) {
-      return;
+  CaptureSettings _settingsOrDefaults() {
+    return ref.read(settingsControllerProvider).value ??
+        CaptureSettings.defaults();
+  }
+
+  bool get _isRecorderOnlyRole =>
+      _settingsOrDefaults().dualCameraRole == DualCameraRole.recorder;
+
+  bool get _sessionActive => _activeSessionId != null;
+
+  void _startDatasetSession() {
+    setState(() {
+      _activeSessionId = DateTime.now().microsecondsSinceEpoch.toString();
+      _sessionClipCount = 0;
+    });
+    ref
+        .read(captureControllerProvider.notifier)
+        .setLastMessage(AppL10n.current.datasetSessionStarted);
+  }
+
+  void _finishDatasetSession() {
+    final count = _sessionClipCount;
+    setState(() {
+      _activeSessionId = null;
+      _sessionClipCount = 0;
+    });
+    ref
+        .read(captureControllerProvider.notifier)
+        .setLastMessage(AppL10n.current.datasetSessionFinished(count));
+  }
+
+  Future<bool> _ensureNativeRollingBufferArmed() async {
+    if (!_useNativeCapturePipeline) {
+      return false;
     }
     if (_isCaptureLocked()) {
-      return;
+      return false;
+    }
+    if (_nativeHighSpeedUnavailable) {
+      return false;
     }
     if (ref.read(captureControllerProvider).isRecording) {
-      return;
+      return true;
     }
     await _startNativeRollingBuffer();
+    return ref.read(captureControllerProvider).isRecording;
+  }
+
+  Future<void> _startRollingBufferOnLaunch() async {
+    if (_room.active && (_roomStopped || _room.peer != null)) return;
+    if (!_useNativeCapturePipeline ||
+        !mounted ||
+        _startupBufferStartInFlight ||
+        !_nativePreviewReady ||
+        _nativeHighSpeedUnavailable) {
+      return;
+    }
+    final state = ref.read(captureControllerProvider);
+    if (!state.hasCameraPermission || !state.isRunning || state.isRecording) {
+      return;
+    }
+    _startupBufferStartInFlight = true;
+    try {
+      await _startNativeRollingBuffer();
+    } finally {
+      _startupBufferStartInFlight = false;
+    }
   }
 
   ActionEvent _fallbackSwingEvent([DateTime? triggeredAt]) {
     final settings =
-        ref.read(settingsControllerProvider).valueOrNull ??
+        ref.read(settingsControllerProvider).value ??
         CaptureSettings.defaults();
     final actionPatternId = CaptureModelCatalog.actionPatternIdFor(
       settings.captureModelId,
     );
     final pattern = ActionPatternCatalog.resolve(
       actionPatternId,
-      preRollMs: (settings.preRollSeconds * 1000).round(),
-      postRollMs: (settings.postRollSeconds * 1000).round(),
+      preRollMs: AppConstants.rollingBufferDurationMs,
+      postRollMs: 0,
       cooldownMs: settings.swingCooldownMs,
     );
     final resolvedTriggeredAt = triggeredAt ?? DateTime.now();
-    final preRollMs = (settings.preRollSeconds * 1000).round();
-    final postRollMs = (settings.postRollSeconds * 1000).round();
+    const preRollMs = AppConstants.rollingBufferDurationMs;
+    const postRollMs = 0;
     return ActionEvent(
       label: pattern.label,
       category: pattern.category,
@@ -138,30 +345,21 @@ class _CapturePageState extends ConsumerState<CapturePage>
     );
   }
 
-  int _eventPreRollMs(ActionEvent event) {
-    return event.triggeredAt
-        .difference(event.resolvedWindowStartAt)
-        .inMilliseconds
-        .clamp(0, 60000);
+  int _eventPreRollMs(ActionEvent _) {
+    return AppConstants.rollingBufferDurationMs;
   }
 
-  int _eventPostRollMs(ActionEvent event) {
-    return event.resolvedWindowEndAt
-        .difference(event.triggeredAt)
-        .inMilliseconds
-        .clamp(0, 60000);
+  int _eventPostRollMs(ActionEvent _) {
+    return 0;
   }
 
-  int _eventWindowDurationMs(ActionEvent event) {
-    return event.resolvedWindowEndAt
-        .difference(event.resolvedWindowStartAt)
-        .inMilliseconds
-        .clamp(0, 60000);
+  int _eventWindowDurationMs(ActionEvent _) {
+    return AppConstants.rollingBufferDurationMs;
   }
 
   Duration _captureCooldownDuration() {
     final settings =
-        ref.read(settingsControllerProvider).valueOrNull ??
+        ref.read(settingsControllerProvider).value ??
         CaptureSettings.defaults();
     return Duration(milliseconds: settings.swingCooldownMs);
   }
@@ -177,11 +375,13 @@ class _CapturePageState extends ConsumerState<CapturePage>
   String _captureCooldownMessage() {
     final lockedUntil = _captureLockedUntil;
     if (lockedUntil == null) {
-      return 'Swing cooldown is active.';
+      return AppL10n.current.swingCooldownActive;
     }
     final remainingMs = lockedUntil.difference(DateTime.now()).inMilliseconds;
     final remainingSeconds = (remainingMs / 1000).clamp(0, double.infinity);
-    return 'Swing cooldown active for ${remainingSeconds.toStringAsFixed(1)}s.';
+    return AppL10n.current.swingCooldownActiveForSeconds(
+      remainingSeconds.toStringAsFixed(1),
+    );
   }
 
   void _armCaptureLock(
@@ -224,7 +424,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (!captureState.isRunning) {
       return;
     }
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       await _ensureNativeRollingBufferArmed();
       return;
     }
@@ -238,8 +438,25 @@ class _CapturePageState extends ConsumerState<CapturePage>
   @override
   void initState() {
     super.initState();
+    _room = PracticeRoom(_roomArm, _roomCapture, _roomRecording, _roomAllowed);
+    _dualCameraSyncService = DualCameraSyncService();
+    _dualCameraState = _dualCameraSyncService.state;
+    _dualCameraStateSubscription = _dualCameraSyncService.states.listen((
+      state,
+    ) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _dualCameraState = state);
+      unawaited(_applyDualCameraFpsNegotiation(_settingsOrDefaults()));
+      unawaited(_flushPendingDualCameraClipUploads());
+    });
+    _remoteSwingTriggerSubscription = _dualCameraSyncService.remoteTriggers
+        .listen((trigger) => unawaited(_handleRemoteSwingTrigger(trigger)));
+    _remoteDualCameraClipSubscription = _dualCameraSyncService.remoteClips
+        .listen((clip) => unawaited(_handleRemoteDualCameraClip(clip)));
     WidgetsBinding.instance.addObserver(this);
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       _nativeCaptureSubscription = _capturePlatformChannel
           .captureEvents()
           .listen(_onNativeCaptureEvent);
@@ -256,12 +473,17 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   @override
   void dispose() {
+    _room.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _autoStopTimer?.cancel();
     _captureCooldownTimer?.cancel();
     _recordingFrameWatchdog?.cancel();
     _volumeKeySubscription?.cancel();
+    _dualCameraStateSubscription?.cancel();
+    _remoteSwingTriggerSubscription?.cancel();
+    _remoteDualCameraClipSubscription?.cancel();
     _nativeCaptureSubscription?.cancel();
+    _completeNativeBufferStart(false);
     _nativeCaptureSubscription = null;
     _volumeKeySubscription = null;
     if (Platform.isAndroid) {
@@ -270,6 +492,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     unawaited(WakelockPlus.disable());
     unawaited(_disposeCameraController());
     unawaited(_poseDetectionService.dispose());
+    unawaited(_dualCameraSyncService.dispose());
     super.dispose();
   }
 
@@ -294,6 +517,14 @@ class _CapturePageState extends ConsumerState<CapturePage>
     unawaited(_triggerSwingEvent());
   }
 
+  void _completeNativeBufferStart(bool started) {
+    final completer = _nativeBufferStartCompleter;
+    _nativeBufferStartCompleter = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(started);
+    }
+  }
+
   void _onNativeCaptureEvent(NativeCaptureEvent event) {
     if (!mounted) {
       return;
@@ -302,7 +533,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
     switch (event) {
       case NativePoseEvent():
         final now = DateTime.now();
-        if (_lastNativePoseHandledAt != null &&
+        if (Platform.isAndroid && _room.peer != null) break;
+        if (!Platform.isAndroid && _lastNativePoseHandledAt != null &&
             now.difference(_lastNativePoseHandledAt!) <
                 const Duration(milliseconds: 80)) {
           break;
@@ -311,24 +543,153 @@ class _CapturePageState extends ConsumerState<CapturePage>
         unawaited(_forwardPoseFrame(_poseFrameFromNativeEvent(event)));
       case NativeCameraStateEvent():
         setState(() {
+          if (event.lensDirection != _nativeLensDirection) {
+            _nativeHighSpeedUnavailable = false;
+          }
           _nativeLensDirection = event.lensDirection;
           _minZoom = event.minZoom;
           _maxZoom = event.maxZoom;
           _zoom = event.zoom.clamp(event.minZoom, event.maxZoom);
           _nativePreviewReady = true;
         });
+        unawaited(_startRollingBufferOnLaunch());
       case NativeBufferStateEvent():
-        ref
-            .read(captureControllerProvider.notifier)
-            .setBufferingActive(event.isBuffering);
+        final wasRecording = ref.read(captureControllerProvider).isRecording;
+        setState(() {
+          if (event.isBuffering && event.highSpeed == true) {
+            _nativeHighSpeedUnavailable = false;
+          }
+          _lastBufferTargetFps = event.targetFps;
+          _lastBufferProfileWidth = event.profileWidth;
+          _lastBufferProfileHeight = event.profileHeight;
+          _lastBufferFrameCapacity = event.queueFrameCapacity;
+          _lastBufferDurationMs = event.queueDurationMs;
+          _lastBufferedFrameCount = event.bufferedFrameCount;
+          _lastBufferedDurationMs = event.bufferedDurationMs;
+          _lastBufferedBytes = event.bufferedBytes;
+          _lastBufferAchievedFps = event.achievedFps;
+          _lastBufferSegmentRecording = event.segmentRecording;
+          _lastBufferSegmentStarting = event.segmentStarting;
+        });
+        final notifier = ref.read(captureControllerProvider.notifier);
+        if (event.segmentRecording) {
+          _recordingStartedAt ??= DateTime.now();
+          if (!wasRecording) {
+            notifier.setRecording(true);
+          }
+          notifier.setBufferingActive(
+            true,
+            lastMessage: wasRecording ? null : AppL10n.current.nativeRollingBufferStarted,
+          );
+          _completeNativeBufferStart(true);
+        } else if (!event.isBuffering) {
+          _recordingStartedAt = null;
+          if (wasRecording) {
+            notifier.setRecording(false);
+          }
+          notifier.setBufferingActive(false);
+          _completeNativeBufferStart(false);
+        } else if (event.segmentStarting) {
+          if (wasRecording) {
+            notifier.setRecording(false);
+          }
+          notifier.setBufferingActive(
+            true,
+            lastMessage: AppL10n.current.startingNativeRollingBuffer,
+          );
+        } else {
+          if (wasRecording) {
+            notifier.setRecording(false);
+          }
+          notifier.setBufferingActive(
+            true,
+            lastMessage: AppL10n.current.rollingBufferWaitingForSegment,
+          );
+        }
+      case NativeRtmpStateEvent():
+        if (event.state == 'error' && (event.message?.isNotEmpty ?? false)) {
+          ref
+              .read(captureControllerProvider.notifier)
+              .setLastMessage(event.message!);
+        }
       case NativeCaptureErrorEvent():
         debugPrint(
           '[CapturePage] native capture error '
           'code=${event.code} message=${event.message}',
         );
+        if (_nativeHighSpeedStopCodes.contains(event.code)) {
+          _autoStopTimer?.cancel();
+          _pendingSwingEvent = null;
+          _pendingClipIdOverride = null;
+          _isFinalizingBufferedClip = false;
+          if (mounted) {
+            setState(() => _nativeHighSpeedUnavailable = true);
+          } else {
+            _nativeHighSpeedUnavailable = true;
+          }
+          final notifier = ref.read(captureControllerProvider.notifier);
+          notifier.setRecording(false);
+          notifier.setBufferingActive(false);
+        }
+        _lastBufferSegmentRecording = false;
+        _lastBufferSegmentStarting = false;
+        _completeNativeBufferStart(false);
         ref
             .read(captureControllerProvider.notifier)
             .setLastMessage(event.message);
+      case NativeHighSpeedEvent():
+        final notifier = ref.read(captureControllerProvider.notifier);
+        switch (event.name) {
+          case 'Framing':
+            setState(() {
+              _windowActive = event.payload['active'] == true;
+              _framing = event.payload['message'] as String? ?? '';
+            });
+          case 'CameraReady':
+            setState(() => _nativePreviewReady = true);
+          case 'CaptureStarted':
+            setState(() {
+              _nativePreviewReady = true;
+              _lastBufferTargetFps = (event.payload['fps'] as num?)?.toDouble();
+              _lastBufferSegmentRecording = true;
+              _lastBufferSegmentStarting = false;
+              _lastBufferFallbackStatus = null;
+            });
+            _recordingStartedAt ??= DateTime.now();
+            notifier.setRecording(true);
+            notifier.setBufferingActive(
+              true,
+              lastMessage: AppL10n.current.nativeHighSpeedCaptureStarted,
+            );
+          case 'CaptureStopped':
+            setState(() {
+              _choosingWindow = _windowActive = false;
+              _framing = '';
+              _lastBufferSegmentRecording = false;
+              _lastBufferSegmentStarting = false;
+            });
+            _recordingStartedAt = null;
+            notifier.setRecording(false);
+            notifier.setBufferingActive(false);
+          case 'ClipSaved':
+            notifier.setLastMessage(AppL10n.current.swingClipSaved);
+          case 'MotionDetected':
+            break;
+          case 'ProfileFallback':
+            final from = event.payload['from'] as String? ?? 'profile';
+            final to = event.payload['to'] as String? ?? 'fallback';
+            final skipped =
+                (event.payload['skippedUnavailable'] as List<Object?>?)
+                    ?.whereType<String>()
+                    .join(', ');
+            final status = skipped == null || skipped.isEmpty
+                ? '$from failed, using $to'
+                : '$from failed, $skipped unavailable, using $to';
+            setState(() => _lastBufferFallbackStatus = status);
+            notifier.setLastMessage(status);
+        }
+      case NativeVideoImportProgressEvent():
+        break;
       case NativeCaptureUnknownEvent():
         break;
     }
@@ -371,7 +732,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       if (state == AppLifecycleState.inactive ||
           state == AppLifecycleState.hidden ||
           state == AppLifecycleState.paused) {
@@ -419,6 +780,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     }
     if (ref.read(captureControllerProvider).isRunning) {
       await WakelockPlus.enable();
+      await _startRollingBufferOnLaunch();
     }
   }
 
@@ -430,12 +792,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
     setState(() => _isOpeningCamera = true);
     try {
       await ref.read(captureControllerProvider.notifier).startSession();
-      await _ensureNativeRollingBufferArmed();
     } catch (_) {
       if (mounted) {
         ref
             .read(captureControllerProvider.notifier)
-            .setLastMessage('Could not restore camera preview.');
+            .setLastMessage(AppL10n.current.couldNotRestoreCameraPreview);
       }
     } finally {
       if (mounted) {
@@ -447,6 +808,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     }
     if (ref.read(captureControllerProvider).isRunning) {
       await WakelockPlus.enable();
+      await _startRollingBufferOnLaunch();
     }
   }
 
@@ -482,6 +844,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
       final microphoneStatus = await Permission.microphone.request();
       final hasCameraPermission = cameraStatus.isGranted;
       final hasMicrophonePermission = microphoneStatus.isGranted;
+      var settings = _settingsOrDefaults();
 
       ref
           .read(captureControllerProvider.notifier)
@@ -494,12 +857,15 @@ class _CapturePageState extends ConsumerState<CapturePage>
         return;
       }
 
+      settings = await _profileRecordingCapabilityIfNeeded(settings);
+      await _applyDualCameraSettings(settings);
       _enableAudio = hasMicrophonePermission;
-      if (_useNativeAndroidPipeline) {
+      if (_useNativeCapturePipeline) {
         setState(() => _isOpeningCamera = true);
         try {
           await ref.read(captureControllerProvider.notifier).startSession();
-          await _ensureNativeRollingBufferArmed();
+          await _applyRecorderOnlyDetectionMode(settings);
+          await _startRollingBufferOnLaunch();
         } finally {
           if (mounted) {
             setState(() => _isOpeningCamera = false);
@@ -528,12 +894,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
         _selectedCameraIndex = 0;
       }
 
-      // Native Android pipeline can keep preview, pose detection, and the
-      // rolling buffer alive together, so arm it immediately when Capture opens.
       await _openSelectedCamera();
       await ref.read(captureControllerProvider.notifier).startSession();
-      await _startPoseStreamIfNeeded();
-      await _ensureNativeRollingBufferArmed();
+      if (!_isRecorderOnlyRole) {
+        await _startPoseStreamIfNeeded();
+      }
     } catch (_) {
       ref
           .read(captureControllerProvider.notifier)
@@ -544,28 +909,381 @@ class _CapturePageState extends ConsumerState<CapturePage>
     }
   }
 
-  Future<void> _startNativeRollingBuffer() async {
+  Future<CaptureSettings> _profileRecordingCapabilityIfNeeded(
+    CaptureSettings settings, {
+    bool forceForDualCamera = false,
+  }) async {
+    final needsProfile =
+        settings.autoSelectBestFps ||
+        (forceForDualCamera && settings.dualCameraRole.isActive);
+    if (_startupRecordingProfileApplied || !needsProfile) {
+      return settings;
+    }
+    _startupRecordingProfileApplied = true;
+    try {
+      final capability = await _capturePlatformChannel
+          .queryRecordingCapability();
+      if (!mounted) {
+        return settings;
+      }
+      setState(() => _recordingCapability = capability);
+      if (capability == null) {
+        return settings;
+      }
+      if (!settings.autoSelectBestFps) {
+        ref
+            .read(captureControllerProvider.notifier)
+            .setLastMessage(
+              AppL10n.current.recordingProfileChecked(capability.summary),
+            );
+        return settings;
+      }
+      final nextMode = minimumHighSpeedVideoFpsMode(
+        capability.recommendedFpsMode,
+      );
+      if (nextMode == settings.videoFpsMode) {
+        ref
+            .read(captureControllerProvider.notifier)
+            .setLastMessage(
+              AppL10n.current.recordingProfileChecked(capability.summary),
+            );
+        return settings;
+      }
+      final next = settings.copyWith(videoFpsMode: nextMode);
+      await ref.read(settingsControllerProvider.notifier).updateSettings(next);
+      ref
+          .read(captureControllerProvider.notifier)
+          .setLastMessage(
+            AppL10n.current.recordingSetToFastestSupported(capability.summary),
+          );
+      return next;
+    } catch (_) {
+      return settings;
+    }
+  }
+
+  Future<void> _applyDualCameraSettings(CaptureSettings settings) async {
+    var effectiveSettings = settings;
+    if (effectiveSettings.dualCameraRole.isActive &&
+        _recordingCapability == null) {
+      effectiveSettings = await _profileRecordingCapabilityIfNeeded(
+        effectiveSettings,
+        forceForDualCamera: true,
+      );
+    }
+    if (effectiveSettings.dualCameraRole.isActive &&
+        effectiveSettings.dualCameraTransportMode ==
+            DualCameraTransportMode.bluetoothControl &&
+        !await _prepareBluetoothControlAccess()) {
+      ref
+          .read(captureControllerProvider.notifier)
+          .setLastMessage('Bluetooth permission is required to link phones.');
+      return;
+    }
+    final advertisedFps =
+        _recordingCapability?.maxFps ??
+        effectiveSettings.videoFpsMode.nominalTargetFps;
+    if (_appliedDualCameraRole == effectiveSettings.dualCameraRole &&
+        _appliedDualCameraTransportMode ==
+            effectiveSettings.dualCameraTransportMode &&
+        _appliedDualCameraAdvertisedFps == advertisedFps) {
+      await _applyRecorderOnlyDetectionMode(effectiveSettings);
+      await _applyDualCameraFpsNegotiation(effectiveSettings);
+      await _flushPendingDualCameraClipUploads();
+      return;
+    }
+    _appliedDualCameraRole = effectiveSettings.dualCameraRole;
+    _appliedDualCameraTransportMode = effectiveSettings.dualCameraTransportMode;
+    _appliedDualCameraAdvertisedFps = advertisedFps;
+    await _dualCameraSyncService.start(
+      role: effectiveSettings.dualCameraRole,
+      transportMode: effectiveSettings.dualCameraTransportMode,
+      advertisedFps: advertisedFps,
+      incomingClipDirectory: await _dualCameraIncomingClipDirectory(),
+    );
+    await _applyRecorderOnlyDetectionMode(effectiveSettings);
+    await _applyDualCameraFpsNegotiation(effectiveSettings);
+    await _flushPendingDualCameraClipUploads();
+  }
+
+  Future<bool> _prepareBluetoothControlAccess() async {
+    if (!Platform.isAndroid && !Platform.isIOS) {
+      return false;
+    }
+    final permissions = Platform.isAndroid
+        ? const [
+            Permission.bluetoothScan,
+            Permission.bluetoothConnect,
+            Permission.bluetoothAdvertise,
+            Permission.locationWhenInUse,
+          ]
+        : const [Permission.bluetooth];
+    var granted = true;
+    for (final permission in permissions) {
+      final status = await permission.request();
+      if (!status.isGranted && !status.isLimited) {
+        granted = false;
+      }
+    }
+    return granted;
+  }
+
+  void _queueApplyDualCameraSettings(CaptureSettings settings) {
+    final advertisedFps =
+        _recordingCapability?.maxFps ?? settings.videoFpsMode.nominalTargetFps;
+    if (_appliedDualCameraRole == settings.dualCameraRole &&
+        _appliedDualCameraTransportMode == settings.dualCameraTransportMode &&
+        _appliedDualCameraAdvertisedFps == advertisedFps) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
+      }
+      unawaited(_applyDualCameraSettings(settings));
+    });
+  }
+
+  int _localRecordingMaxFps(CaptureSettings settings) {
+    return _recordingCapability?.maxFps ??
+        settings.videoFpsMode.nominalTargetFps;
+  }
+
+  String _videoFpsLabel(CaptureSettings settings) {
+    final fps =
+        _lastBufferAchievedFps ??
+        _lastBufferTargetFps ??
+        minimumHighSpeedVideoFpsMode(
+          settings.videoFpsMode,
+        ).nominalTargetFps.toDouble();
+    final width = _lastBufferProfileWidth;
+    final height = _lastBufferProfileHeight;
+    if (width != null && width > 0 && height != null && height > 0) {
+      return '${width}x$height ${_formatFps(fps)}fps';
+    }
+    return '${_formatFps(fps)}fps';
+  }
+
+  String _videoFpsDetail(CaptureSettings settings) {
+    final fallbackStatus = _lastBufferFallbackStatus;
+    if (fallbackStatus != null) {
+      return fallbackStatus;
+    }
+    final frames = _lastBufferedFrameCount ?? _lastBufferFrameCapacity;
+    final durationMs =
+        _lastBufferedDurationMs ??
+        _lastBufferDurationMs ??
+        AppConstants.rollingBufferDurationMs;
+    final seconds = durationMs / 1000;
+    final secondsLabel = seconds == seconds.roundToDouble()
+        ? seconds.toStringAsFixed(0)
+        : seconds.toStringAsFixed(1);
+    final bytes = _lastBufferedBytes;
+    final sizeLabel = bytes != null && bytes > 0
+        ? ' / ${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+        : '';
+    if (frames != null && frames > 0) {
+      return 'Buffer $frames frames / ${secondsLabel}s$sizeLabel';
+    }
+    return 'Buffer ${secondsLabel}s';
+  }
+
+  String _formatFps(num fps) {
+    final value = fps.toDouble();
+    if (value == value.roundToDouble()) {
+      return value.toStringAsFixed(0);
+    }
+    return value.toStringAsFixed(1);
+  }
+
+  Future<double?> _readSavedVideoFps(String videoPath) async {
+    try {
+      final metadata = await _capturePlatformChannel.readVideoMetadata(
+        videoPath,
+      );
+      final fps = metadata?.frameRate;
+      if (fps == null || fps <= 0 || fps.isNaN || fps.isInfinite) {
+        return null;
+      }
+      return fps;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  List<int?> _peerRecordingMaxFps(DualCameraRole role) {
+    final expectedPeerRole = switch (role) {
+      DualCameraRole.detector => DualCameraRole.recorder,
+      DualCameraRole.recorder => DualCameraRole.detector,
+      DualCameraRole.disabled => null,
+    };
+    if (expectedPeerRole == null) {
+      return const [];
+    }
+    return _dualCameraState.peers
+        .where((peer) => peer.role == expectedPeerRole)
+        .map((peer) => peer.advertisedFps)
+        .toList(growable: false);
+  }
+
+  Future<void> _applyDualCameraFpsNegotiation(CaptureSettings settings) async {
+    if (!settings.dualCameraRole.isActive) {
+      return;
+    }
+    final peerFps = _peerRecordingMaxFps(
+      settings.dualCameraRole,
+    ).where((fps) => fps != null && fps > 0).toList(growable: false);
+    if (peerFps.isEmpty) {
+      return;
+    }
+    final nextMode = minimumHighSpeedVideoFpsMode(
+      recommendedSharedVideoFpsMode(
+        localMaxFps: _localRecordingMaxFps(settings),
+        peerMaxFps: peerFps,
+      ),
+    );
+    if (nextMode == settings.videoFpsMode) {
+      return;
+    }
+    final next = settings.copyWith(videoFpsMode: nextMode);
+    await ref.read(settingsControllerProvider.notifier).updateSettings(next);
+    ref
+        .read(captureControllerProvider.notifier)
+        .setLastMessage(
+          'Dual camera synced at ${nextMode.nominalTargetFps}fps.',
+        );
+  }
+
+  Future<void> _applyRecorderOnlyDetectionMode(CaptureSettings settings) async {
+    if (!_useNativeCapturePipeline ||
+        !ref.read(captureControllerProvider).isRunning) {
+      return;
+    }
+    try {
+      if (settings.dualCameraRole == DualCameraRole.recorder) {
+        await _capturePlatformChannel.stopDetection();
+        ref
+            .read(captureControllerProvider.notifier)
+            .setLastMessage('Recorder phone ready. Rolling buffer is armed.');
+      } else {
+        await _capturePlatformChannel.startDetection();
+      }
+    } catch (_) {}
+  }
+
+  Future<bool> _startNativeRollingBuffer({
+    bool waitForRecordingSegment = false,
+    bool allowRetryWhenUnavailable = false,
+  }) async {
     if (_isCaptureLocked()) {
       ref
           .read(captureControllerProvider.notifier)
           .setLastMessage(_captureCooldownMessage());
-      return;
+      return false;
     }
-    final settings =
-        ref.read(settingsControllerProvider).valueOrNull ??
-        CaptureSettings.defaults();
-    await _capturePlatformChannel.startBuffering(
-      preRollMs: (settings.preRollSeconds * 1000).round(),
-      postRollMs: (settings.postRollSeconds * 1000).round(),
-    );
-    _recordingStartedAt ??= DateTime.now();
-    ref.read(captureControllerProvider.notifier).setRecording(true);
+    if (_nativeHighSpeedUnavailable) {
+      if (allowRetryWhenUnavailable) {
+        if (mounted) {
+          setState(() => _nativeHighSpeedUnavailable = false);
+        } else {
+          _nativeHighSpeedUnavailable = false;
+        }
+        _lastBufferSegmentRecording = false;
+        _lastBufferSegmentStarting = false;
+      } else {
+        ref
+            .read(captureControllerProvider.notifier)
+            .setLastMessage(AppL10n.current.highSpeedRollingBufferUnavailable);
+        return false;
+      }
+    }
+    if (_lastBufferSegmentRecording) {
+      _recordingStartedAt ??= DateTime.now();
+      ref.read(captureControllerProvider.notifier).setRecording(true);
+      _completeNativeBufferStart(true);
+      return true;
+    }
+    if (_lastBufferSegmentStarting) {
+      if (!waitForRecordingSegment) {
+        ref
+            .read(captureControllerProvider.notifier)
+            .setBufferingActive(
+              true,
+              lastMessage: AppL10n.current.startingNativeRollingBuffer,
+            );
+        return true;
+      }
+      _completeNativeBufferStart(false);
+      final pendingStartCompleter = Completer<bool>();
+      _nativeBufferStartCompleter = pendingStartCompleter;
+      final started = await pendingStartCompleter.future.timeout(
+        const Duration(seconds: 7),
+        onTimeout: () => false,
+      );
+      if (!started && mounted) {
+        ref
+            .read(captureControllerProvider.notifier)
+            .setLastMessage(AppL10n.current.nativeRollingBufferStillStarting);
+      }
+      return started;
+    }
+    Completer<bool>? startCompleter;
+    if (waitForRecordingSegment && !_lastBufferSegmentRecording) {
+      _completeNativeBufferStart(false);
+      startCompleter = Completer<bool>();
+      _nativeBufferStartCompleter = startCompleter;
+    }
+    if (mounted) {
+      setState(() => _lastBufferFallbackStatus = null);
+    } else {
+      _lastBufferFallbackStatus = null;
+    }
+    try {
+      await ref
+          .read(captureControllerProvider.notifier)
+          .startNativeRollingBuffer();
+    } on PlatformException catch (error) {
+      _completeNativeBufferStart(false);
+      ref.read(captureControllerProvider.notifier).setRecording(false);
+      ref
+          .read(captureControllerProvider.notifier)
+          .setBufferingActive(
+            false,
+            lastMessage: error.message ?? AppL10n.current.nativeRollingBufferFailed,
+          );
+      return false;
+    }
     ref
         .read(captureControllerProvider.notifier)
         .setBufferingActive(
           true,
-          lastMessage: 'Native rolling buffer started.',
+          lastMessage: _lastBufferSegmentRecording
+              ? AppL10n.current.nativeRollingBufferStarted
+              : AppL10n.current.startingNativeRollingBuffer,
         );
+    if (_lastBufferSegmentRecording) {
+      _recordingStartedAt ??= DateTime.now();
+      ref.read(captureControllerProvider.notifier).setRecording(true);
+      _completeNativeBufferStart(true);
+      return true;
+    }
+    if (startCompleter == null) {
+      return true;
+    }
+    final started = await startCompleter.future.timeout(
+      const Duration(seconds: 7),
+      onTimeout: () => false,
+    );
+    if (!started && mounted) {
+      ref
+          .read(captureControllerProvider.notifier)
+          .setLastMessage(
+            _lastBufferSegmentStarting
+                ? AppL10n.current.nativeRollingBufferStillStarting
+                : AppL10n.current.nativeRollingBufferNoSegmentYet,
+          );
+    }
+    return started;
   }
 
   Future<void> _stopNativeRollingBuffer() async {
@@ -573,10 +1291,14 @@ class _CapturePageState extends ConsumerState<CapturePage>
     _autoStopTimer?.cancel();
     _recordingStartedAt = null;
     _pendingSwingEvent = null;
+    _pendingClipIdOverride = null;
+    _lastBufferSegmentRecording = false;
+    _lastBufferSegmentStarting = false;
+    _completeNativeBufferStart(false);
     ref.read(captureControllerProvider.notifier).setRecording(false);
     ref
         .read(captureControllerProvider.notifier)
-        .setBufferingActive(false, lastMessage: 'Rolling buffer stopped.');
+        .setBufferingActive(false, lastMessage: AppL10n.current.rollingBufferStopped);
   }
 
   Future<void> _saveNativeBufferedSwing() async {
@@ -586,22 +1308,33 @@ class _CapturePageState extends ConsumerState<CapturePage>
       return;
     }
 
-    final clipId = DateTime.now().microsecondsSinceEpoch.toString();
+    final rtmpSwingId = ref.read(captureControllerProvider).lastRtmpSwingId;
+    final clipIdOverride = _pendingClipIdOverride;
+    final clipId = (clipIdOverride != null && clipIdOverride.isNotEmpty)
+        ? clipIdOverride
+        : (rtmpSwingId != null && rtmpSwingId.isNotEmpty)
+        ? rtmpSwingId
+        : DateTime.now().microsecondsSinceEpoch.toString();
     final outputPath = await _buildClipPath(clipId);
     final effectivePreRollMs = _eventPreRollMs(event);
     final effectivePostRollMs = _eventPostRollMs(event);
 
     ref
         .read(captureControllerProvider.notifier)
-        .setSavingState('Saving buffered clip from native rolling buffer.');
+        .setSavingState(AppL10n.current.savingBufferedClipNative);
 
     try {
-      final savedPath = await _capturePlatformChannel.saveBufferedClip(
-        outputPath: outputPath,
-        triggerEpochMs: event.triggeredAt.millisecondsSinceEpoch,
-        preRollMs: effectivePreRollMs,
-        postRollMs: effectivePostRollMs,
-      );
+      final savedPath = _room.host != null
+          ? await _room.saveFront(
+              outputPath,
+              event.triggeredAt.millisecondsSinceEpoch,
+            )
+          : await _capturePlatformChannel.saveBufferedClip(
+              outputPath: outputPath,
+              triggerEpochMs: event.triggeredAt.millisecondsSinceEpoch,
+              preRollMs: effectivePreRollMs,
+              postRollMs: effectivePostRollMs,
+            );
       final finalPath = savedPath != null && savedPath.isNotEmpty
           ? savedPath
           : outputPath;
@@ -623,13 +1356,19 @@ class _CapturePageState extends ConsumerState<CapturePage>
         location = null;
       }
 
+      final clipEndAt = event.triggeredAt;
+      final clipStartAt = clipEndAt.subtract(
+        const Duration(milliseconds: AppConstants.rollingBufferDurationMs),
+      );
       final durationMs = _eventWindowDurationMs(event);
+      final videoFps = await _readSavedVideoFps(finalPath);
       final poseJsonPath = await _savePoseJsonForClip(
         clipId: clipId,
         videoPath: finalPath,
         event: event,
-        clipStartAt: event.resolvedWindowStartAt,
-        clipEndAt: event.resolvedWindowEndAt,
+        clipStartAt: clipStartAt,
+        clipEndAt: clipEndAt,
+        videoFps: videoFps,
       );
       await ref
           .read(captureControllerProvider.notifier)
@@ -641,16 +1380,53 @@ class _CapturePageState extends ConsumerState<CapturePage>
             latitude: location?.latitude,
             longitude: location?.longitude,
             locationLabel: location?.label,
+            sessionId: _activeSessionId,
+            clipIndex: _sessionActive ? _sessionClipCount : null,
+            sessionStatus: _sessionActive
+                ? CaptureSessionStatus.committed
+                : null,
+            modelLabel: event.label,
+            modelConfidence: event.score,
             savedToGallery: false,
+            videoFps: videoFps,
           );
+      if (_sessionActive) {
+        setState(() => _sessionClipCount++);
+      }
+      await _handleSavedDualCameraClip(
+        clipId: clipId,
+        videoPath: finalPath,
+        event: event,
+        durationMs: durationMs,
+        thumbnailPath: thumbnailPath,
+        poseJsonPath: poseJsonPath,
+        videoFps: videoFps,
+      );
+
+      final settings =
+          ref.read(settingsControllerProvider).value ??
+          CaptureSettings.defaults();
+      if (settings.rtmpEnabled && settings.rtmpUrl.trim().isNotEmpty) {
+        final base = settings.rtmpUrl.trim();
+        final clipUrl = '$base/swings/$clipId';
+        final w = event.score.clamp(0.0, 1.0);
+        unawaited(
+          _capturePlatformChannel.publishSwingClip(
+            url: clipUrl,
+            filePath: finalPath,
+            swingId: clipId,
+            weight: w,
+          ),
+        );
+      }
 
       final savedToGallery = await _maybeSaveToGallery(finalPath);
       if (savedToGallery) {
         ref
             .read(captureControllerProvider.notifier)
-            .setLastMessage('Saved to local history and Photos.');
+            .setLastMessage(AppL10n.current.savedToHistoryAndPhotos);
       }
-      if (_isCaptureLocked() &&
+      if (!_room.active && _isCaptureLocked() &&
           ref.read(captureControllerProvider).isRecording) {
         _rearmBufferAfterCooldown = true;
         await _stopNativeRollingBuffer();
@@ -662,21 +1438,22 @@ class _CapturePageState extends ConsumerState<CapturePage>
             .read(captureControllerProvider.notifier)
             .setBufferingActive(
               true,
-              lastMessage: 'Clip saved. Rolling buffer is still armed.',
+              lastMessage: AppL10n.current.clipSavedBufferStillArmed,
             );
       }
     } on MissingPluginException {
       ref
           .read(captureControllerProvider.notifier)
           .setLastMessage(
-            'Native rolling buffer is not available in this build.',
+            AppL10n.current.nativeRollingBufferNotAvailable,
           );
     } on PlatformException catch (error) {
       ref
           .read(captureControllerProvider.notifier)
-          .setLastMessage(error.message ?? 'Saving buffered clip failed.');
+          .setLastMessage(error.message ?? AppL10n.current.savingBufferedClipFailed);
     } finally {
       _pendingSwingEvent = null;
+      _pendingClipIdOverride = null;
       _isFinalizingBufferedClip = false;
       if (mounted) {
         setState(() {});
@@ -687,7 +1464,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   Future<void> _openSelectedCamera({
     bool forceStartCapturePipeline = false,
   }) async {
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       return;
     }
     if (_selectedCameraIndex < 0 || _selectedCameraIndex >= _cameras.length) {
@@ -717,10 +1494,16 @@ class _CapturePageState extends ConsumerState<CapturePage>
     setState(() => _isOpeningCamera = true);
 
     final previous = _cameraController;
+    final mediaSettings =
+        ref.read(settingsControllerProvider).value ??
+        CaptureSettings.defaults();
+    final fpsMode = minimumHighSpeedVideoFpsMode(mediaSettings.videoFpsMode);
     final controller = CameraController(
       _cameras[_selectedCameraIndex],
       _resolutionPreset,
       enableAudio: _enableAudio,
+      fps: fpsMode.iosCaptureFps,
+      videoBitrate: fpsMode.iosVideoBitrate,
       imageFormatGroup: Platform.isIOS
           ? ImageFormatGroup.bgra8888
           : ImageFormatGroup.nv21,
@@ -804,7 +1587,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   Future<void> _disposeCameraController() async {
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       await _disposeNativeSession();
       return;
     }
@@ -849,7 +1632,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   Future<void> _restoreCameraController() async {
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       await _restoreNativeSession();
       return;
     }
@@ -864,7 +1647,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (!ref.read(captureControllerProvider).hasCameraPermission) {
       return;
     }
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       await _restoreNativeSession();
       return;
     }
@@ -924,11 +1707,14 @@ class _CapturePageState extends ConsumerState<CapturePage>
       return;
     }
     final clamped = value.clamp(_minZoom!, _maxZoom!);
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       try {
         await _capturePlatformChannel.setZoomRatio(clamped);
         if (mounted) {
-          setState(() => _zoom = clamped);
+          setState(() {
+            _zoom = clamped;
+            _nativeHighSpeedUnavailable = false;
+          });
         }
       } catch (_) {}
       return;
@@ -947,6 +1733,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   void _onPreviewScaleStart(ScaleStartDetails details) {
+    if (_windowActive || _choosingWindow) {
+      _scaleGestureStartZoom = null;
+      return;
+    }
     if (!_zoomSupported) {
       return;
     }
@@ -965,6 +1755,9 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   Future<void> _startPoseStreamIfNeeded() async {
+    if (_isRecorderOnlyRole) {
+      return;
+    }
     final controller = _cameraController;
     final captureState = ref.read(captureControllerProvider);
     if (controller == null ||
@@ -1067,7 +1860,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
       return;
     }
 
-    final settings = ref.read(settingsControllerProvider).valueOrNull;
+    final settings = ref.read(settingsControllerProvider).value;
     final state = ref.read(captureControllerProvider);
     if (settings == null ||
         !_autoDetectionEnabled(settings) ||
@@ -1079,7 +1872,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     final pendingEvent = _pendingSwingEvent ?? state.lastActionEvent;
     final event = pendingEvent ?? _fallbackSwingEvent();
     _armCaptureLock(event);
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       if (state.isRecording) {
         _pendingSwingEvent = event;
         _scheduleAutoFinalize(event);
@@ -1087,14 +1880,19 @@ class _CapturePageState extends ConsumerState<CapturePage>
       }
       _pendingSwingEvent = event;
       _autoStartedRecording = true;
-      await _startNativeRollingBuffer();
+      final started = await _startNativeRollingBuffer(
+        waitForRecordingSegment: true,
+      );
+      if (!started) {
+        return;
+      }
       _scheduleAutoFinalize(event);
       ref
           .read(captureControllerProvider.notifier)
           .setBufferingActive(
             true,
             lastMessage:
-                'Cross-body move detected. Capturing buffered clip now.',
+                AppL10n.current.crossBodyMoveCapturing,
           );
       if (mounted) {
         setState(() {});
@@ -1127,7 +1925,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
         .read(captureControllerProvider.notifier)
         .setBufferingActive(
           true,
-          lastMessage: 'Cross-body move detected. Capturing buffered clip now.',
+          lastMessage: AppL10n.current.crossBodyMoveCapturing,
         );
     _scheduleAutoFinalize(event);
     if (mounted) {
@@ -1137,7 +1935,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   void _scheduleAutoFinalize(ActionEvent event) {
     _autoStopTimer?.cancel();
-    final remaining = event.resolvedWindowEndAt.difference(DateTime.now());
+    final windowEndAt = event.triggeredAt.add(
+      Duration(milliseconds: _eventPostRollMs(event)),
+    );
+    final remaining = windowEndAt.difference(DateTime.now());
     final wait = remaining.isNegative
         ? const Duration(milliseconds: 50)
         : remaining;
@@ -1151,8 +1952,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   Future<void> _startManualCaptureFromBuffer() async {
+    if (_room.peer != null) return;
+    _roomStopped = false;
     final settings =
-        ref.read(settingsControllerProvider).valueOrNull ??
+        ref.read(settingsControllerProvider).value ??
         CaptureSettings.defaults();
     if (_pendingSwingEvent != null || _isFinalizingBufferedClip) {
       return;
@@ -1165,8 +1968,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
     }
 
     final event = _fallbackSwingEvent();
-    _armCaptureLock(event);
-    if (_useNativeAndroidPipeline) {
+    final clipId = DateTime.now().microsecondsSinceEpoch.toString();
+    if (_useNativeCapturePipeline) {
       final captureState = ref.read(captureControllerProvider);
       if (!captureState.isRunning) {
         await _toggleSession();
@@ -1174,15 +1977,20 @@ class _CapturePageState extends ConsumerState<CapturePage>
           return;
         }
       }
-      await _ensureNativeRollingBufferArmed();
+      if (!await _ensureNativeRollingBufferArmed()) {
+        return;
+      }
+      _armCaptureLock(event);
+      _pendingClipIdOverride = clipId;
       _pendingSwingEvent = event;
+      unawaited(_broadcastDualCameraTrigger(event, swingId: clipId));
       ref
           .read(captureControllerProvider.notifier)
           .setBufferingActive(
             true,
             lastMessage: _autoDetectionEnabled(settings)
-                ? 'Manual capture armed. Saving the current buffered swing.'
-                : 'Manual capture armed from rolling buffer. Collecting post-roll.',
+                ? AppL10n.current.manualCaptureArmedSaving
+                : AppL10n.current.manualCaptureArmedPostRoll,
           );
       _scheduleAutoFinalize(event);
       if (mounted) {
@@ -1191,6 +1999,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
       return;
     }
 
+    _armCaptureLock(event);
     if (!_isCameraReady) {
       await _toggleSession();
       if (!_isCameraReady) {
@@ -1205,13 +2014,15 @@ class _CapturePageState extends ConsumerState<CapturePage>
       return;
     }
 
+    _pendingClipIdOverride = clipId;
     _pendingSwingEvent = event;
+    unawaited(_broadcastDualCameraTrigger(event, swingId: clipId));
     ref
         .read(captureControllerProvider.notifier)
         .setBufferingActive(
           true,
           lastMessage:
-              'Manual capture armed from rolling buffer. Collecting post-roll.',
+              AppL10n.current.manualCaptureArmedPostRoll,
         );
     _scheduleAutoFinalize(event);
     if (mounted) {
@@ -1221,6 +2032,239 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   Future<void> _triggerSwingEvent() async {
     await _startManualCaptureFromBuffer();
+  }
+
+  Future<void> _broadcastDualCameraTrigger(
+    ActionEvent event, {
+    required String swingId,
+  }) async {
+    final settings = _settingsOrDefaults();
+    if (settings.dualCameraRole != DualCameraRole.detector) {
+      return;
+    }
+    await _dualCameraSyncService.sendTrigger(
+      DualCameraTrigger(
+        swingId: swingId,
+        triggeredAt: event.triggeredAt,
+        preRollMs: _eventPreRollMs(event),
+        postRollMs: _eventPostRollMs(event),
+        score: event.score,
+        modelLabel: event.label,
+      ),
+    );
+  }
+
+  Future<void> _handleRemoteSwingTrigger(RemoteSwingTrigger trigger) async {
+    final settings = _settingsOrDefaults();
+    if (settings.dualCameraRole != DualCameraRole.recorder) {
+      return;
+    }
+    if (_pendingSwingEvent != null || _isFinalizingBufferedClip) {
+      return;
+    }
+    final event = ActionEvent(
+      label: trigger.modelLabel,
+      category: 'dual_camera',
+      triggeredAt: trigger.localTriggeredAt,
+      score: trigger.score,
+      preRollMs: trigger.preRollMs,
+      postRollMs: trigger.postRollMs,
+      windowStartAt: trigger.localTriggeredAt.subtract(
+        Duration(milliseconds: trigger.preRollMs),
+      ),
+      windowEndAt: trigger.localTriggeredAt.add(
+        Duration(milliseconds: trigger.postRollMs),
+      ),
+      reason: 'remote detector trigger from ${trigger.senderName}',
+    );
+    if (_isCaptureLocked()) {
+      ref
+          .read(captureControllerProvider.notifier)
+          .setLastMessage(_captureCooldownMessage());
+      return;
+    }
+
+    final captureState = ref.read(captureControllerProvider);
+    if (!captureState.isRunning) {
+      await _toggleSession();
+      if (!ref.read(captureControllerProvider).isRunning) {
+        return;
+      }
+    }
+    if (_useNativeCapturePipeline) {
+      if (!await _ensureNativeRollingBufferArmed()) {
+        return;
+      }
+    } else if (!ref.read(captureControllerProvider).isRecording) {
+      await _startManualPreRollBuffer();
+      if (!ref.read(captureControllerProvider).isRecording) {
+        return;
+      }
+    }
+    _pendingSwingEvent = event;
+    _pendingClipIdOverride = trigger.swingId;
+    _armCaptureLock(event, rearmBufferAfterCooldown: true);
+    ref
+        .read(captureControllerProvider.notifier)
+        .setBufferingActive(
+          true,
+          lastMessage: 'Remote trigger received. Saving synchronized swing.',
+        );
+    _scheduleAutoFinalize(event);
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _handleRemoteDualCameraClip(RemoteDualCameraClip clip) async {
+    final settings = _settingsOrDefaults();
+    if (settings.dualCameraRole != DualCameraRole.detector) {
+      return;
+    }
+    _remoteDualCameraClips[clip.swingId] = clip;
+    ref
+        .read(captureControllerProvider.notifier)
+        .setLastMessage('Recorder clip received. Building dual-camera MKV.');
+    await _tryBuildDualCameraMkv(clip.swingId);
+  }
+
+  Future<void> _handleSavedDualCameraClip({
+    required String clipId,
+    required String videoPath,
+    required ActionEvent event,
+    required int durationMs,
+    String? thumbnailPath,
+    String? poseJsonPath,
+    double? videoFps,
+  }) async {
+    final settings = _settingsOrDefaults();
+    if (settings.dualCameraRole == DualCameraRole.recorder) {
+      final upload = _PendingDualCameraClipUpload(
+        swingId: clipId,
+        filePath: videoPath,
+        preRollMs: _eventPreRollMs(event),
+        postRollMs: _eventPostRollMs(event),
+        durationMs: durationMs,
+      );
+      if (settings.dualCameraTransportMode ==
+          DualCameraTransportMode.bluetoothControl) {
+        _pendingDualCameraClipUploads[clipId] = upload;
+        ref
+            .read(captureControllerProvider.notifier)
+            .setLastMessage('Recorder clip saved. Connect Wi-Fi to merge.');
+      } else {
+        unawaited(_sendOrQueueDualCameraClip(upload));
+      }
+      return;
+    }
+    if (settings.dualCameraRole != DualCameraRole.detector) {
+      return;
+    }
+    if (_dualCameraState.recorderPeers.isEmpty) {
+      return;
+    }
+    _localDualCameraClips[clipId] = _LocalDualCameraClip(
+      swingId: clipId,
+      videoPath: videoPath,
+      event: event,
+      durationMs: durationMs,
+      thumbnailPath: thumbnailPath ?? '',
+      poseJsonPath: poseJsonPath,
+      videoFps: videoFps,
+    );
+    await _tryBuildDualCameraMkv(clipId);
+  }
+
+  Future<void> _sendOrQueueDualCameraClip(
+    _PendingDualCameraClipUpload upload,
+  ) async {
+    final delivered = await _dualCameraSyncService.sendRecordedClip(
+      filePath: upload.filePath,
+      swingId: upload.swingId,
+      preRollMs: upload.preRollMs,
+      postRollMs: upload.postRollMs,
+      durationMs: upload.durationMs,
+    );
+    if (delivered > 0) {
+      _pendingDualCameraClipUploads.remove(upload.swingId);
+      return;
+    }
+    _pendingDualCameraClipUploads[upload.swingId] = upload;
+  }
+
+  Future<void> _flushPendingDualCameraClipUploads() async {
+    final settings = _settingsOrDefaults();
+    if (settings.dualCameraRole != DualCameraRole.recorder ||
+        settings.dualCameraTransportMode != DualCameraTransportMode.wifi ||
+        _pendingDualCameraClipUploads.isEmpty ||
+        !_dualCameraState.peers.any(
+          (peer) =>
+              peer.role == DualCameraRole.detector &&
+              peer.transport == DualCameraTransportMode.wifi,
+        )) {
+      return;
+    }
+    final pending = _pendingDualCameraClipUploads.values.toList(
+      growable: false,
+    );
+    for (final upload in pending) {
+      await _sendOrQueueDualCameraClip(upload);
+    }
+  }
+
+  Future<void> _tryBuildDualCameraMkv(String swingId) async {
+    if (_dualCameraMkvCompleted.contains(swingId) ||
+        _dualCameraMkvInFlight.contains(swingId)) {
+      return;
+    }
+    final local = _localDualCameraClips[swingId];
+    final remote = _remoteDualCameraClips[swingId];
+    if (local == null || remote == null) {
+      return;
+    }
+    _dualCameraMkvInFlight.add(swingId);
+    try {
+      final outputPath = await _buildDualCameraMkvPath(swingId);
+      final result = await _dualCameraMkvMuxer.mux(
+        detectorVideoPath: local.videoPath,
+        recorderVideoPath: remote.filePath,
+        outputPath: outputPath,
+        detectorTrackName: AppL10n.current.dualCameraRoleDetectorPhone,
+        recorderTrackName: remote.senderName.isNotEmpty
+            ? remote.senderName
+            : AppL10n.current.dualCameraRoleRecorderPhone,
+      );
+      _dualCameraMkvCompleted.add(swingId);
+      _localDualCameraClips.remove(swingId);
+      _remoteDualCameraClips.remove(swingId);
+      final videoFps =
+          await _readSavedVideoFps(result.outputPath) ?? local.videoFps;
+      await ref
+          .read(captureControllerProvider.notifier)
+          .saveManualCapture(
+            videoPath: result.outputPath,
+            durationMs: max(local.durationMs, result.durationMs),
+            thumbnailPath: local.thumbnailPath,
+            poseJsonPath: local.poseJsonPath,
+            sessionId: _activeSessionId,
+            sessionStatus: _sessionActive
+                ? CaptureSessionStatus.committed
+                : null,
+            modelLabel: 'dual_camera_${local.event.label}',
+            modelConfidence: local.event.score,
+            savedToGallery: false,
+            videoFps: videoFps,
+          );
+      ref
+          .read(captureControllerProvider.notifier)
+          .setLastMessage('Dual-camera MKV saved to local history.');
+    } catch (_) {
+      ref
+          .read(captureControllerProvider.notifier)
+          .setLastMessage('Dual-camera MKV merge failed.');
+    } finally {
+      _dualCameraMkvInFlight.remove(swingId);
+    }
   }
 
   void _handleCaptureStateTransition(
@@ -1235,7 +2279,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     }
 
     final settings =
-        ref.read(settingsControllerProvider).valueOrNull ??
+        ref.read(settingsControllerProvider).value ??
         CaptureSettings.defaults();
 
     if (!next.isRunning) {
@@ -1246,18 +2290,30 @@ class _CapturePageState extends ConsumerState<CapturePage>
       return;
     }
 
-    if (_useNativeAndroidPipeline) {
+    if (_room.peer != null || (_room.host != null && (_roomStopped || _isFinalizingBufferedClip))) return;
+    if (_useNativeCapturePipeline) {
       if (previous?.detectionState.stage != DetectionStage.swingDetected &&
           next.detectionState.stage == DetectionStage.swingDetected) {
         _pendingSwingEvent =
             next.lastActionEvent ?? _pendingSwingEvent ?? _fallbackSwingEvent();
+        final swingId =
+            next.lastRtmpSwingId ??
+            DateTime.now().microsecondsSinceEpoch.toString();
+        _pendingClipIdOverride = swingId;
+        unawaited(
+          _broadcastDualCameraTrigger(_pendingSwingEvent!, swingId: swingId),
+        );
         if (next.isRecording) {
           _scheduleAutoFinalize(_pendingSwingEvent!);
         } else if (_autoDetectionEnabled(settings)) {
           unawaited(() async {
             _autoStartedRecording = true;
-            await _startNativeRollingBuffer();
-            if (mounted && ref.read(captureControllerProvider).isRecording) {
+            final started = await _startNativeRollingBuffer(
+              waitForRecordingSegment: true,
+            );
+            if (started &&
+                mounted &&
+                ref.read(captureControllerProvider).isRecording) {
               _scheduleAutoFinalize(_pendingSwingEvent!);
             }
           }());
@@ -1270,6 +2326,13 @@ class _CapturePageState extends ConsumerState<CapturePage>
         next.detectionState.stage == DetectionStage.swingDetected) {
       _pendingSwingEvent =
           next.lastActionEvent ?? _pendingSwingEvent ?? _fallbackSwingEvent();
+      final swingId =
+          next.lastRtmpSwingId ??
+          DateTime.now().microsecondsSinceEpoch.toString();
+      _pendingClipIdOverride = swingId;
+      unawaited(
+        _broadcastDualCameraTrigger(_pendingSwingEvent!, swingId: swingId),
+      );
       if ((_cameraController?.value.isRecordingVideo ?? false) ||
           next.isRecording) {
         _scheduleAutoFinalize(_pendingSwingEvent!);
@@ -1298,7 +2361,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
       return;
     }
 
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       if (captureState.isRunning) {
         if (captureState.isRecording) {
           await _stopNativeRollingBuffer();
@@ -1308,7 +2371,6 @@ class _CapturePageState extends ConsumerState<CapturePage>
       }
 
       await captureNotifier.startSession();
-      await _ensureNativeRollingBufferArmed();
       return;
     }
 
@@ -1333,13 +2395,18 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   Future<void> _toggleRecording() async {
+    if (_room.peer != null) {
+      await _showRoom();
+      return;
+    }
+    if (_room.host != null) _roomStopped = _roomRecording();
     final sessionState = ref.read(captureControllerProvider);
     if (!sessionState.hasCameraPermission) {
       await openAppSettings();
       return;
     }
 
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       if (!sessionState.isRunning) {
         await _toggleSession();
         if (!ref.read(captureControllerProvider).isRunning) {
@@ -1350,7 +2417,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
       if (ref.read(captureControllerProvider).isRecording) {
         await _stopNativeRollingBuffer();
       } else {
-        await _startNativeRollingBuffer();
+        await _startNativeRollingBuffer(
+          waitForRecordingSegment: true,
+          allowRetryWhenUnavailable: true,
+        );
       }
       return;
     }
@@ -1407,7 +2477,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
         .read(captureControllerProvider.notifier)
         .setBufferingActive(
           true,
-          lastMessage: 'Manual pre-roll buffer started.',
+          lastMessage: AppL10n.current.manualPreRollBufferStarted,
         );
     if (mounted) {
       setState(() {});
@@ -1418,7 +2488,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (_isFinalizingBufferedClip) {
       return;
     }
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       _isFinalizingBufferedClip = true;
       await _saveNativeBufferedSwing();
       return;
@@ -1460,6 +2530,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (!saveClip || event == null) {
       await _safeDeleteFile(rawPath);
       _isFinalizingBufferedClip = false;
+      _pendingClipIdOverride = null;
       if (mounted) {
         setState(() {});
       }
@@ -1473,9 +2544,11 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
     ref
         .read(captureControllerProvider.notifier)
-        .setSavingState('Saving pre-roll clip from the live buffer.');
+        .setSavingState(AppL10n.current.savingPreRollClipLiveBuffer);
 
-    final clipId = DateTime.now().microsecondsSinceEpoch.toString();
+    final clipId =
+        _pendingClipIdOverride ??
+        DateTime.now().microsecondsSinceEpoch.toString();
     final triggerMs = event.triggeredAt
         .difference(bufferStartedAt)
         .inMilliseconds
@@ -1519,12 +2592,14 @@ class _CapturePageState extends ConsumerState<CapturePage>
       location = null;
     }
 
+    final videoFps = await _readSavedVideoFps(trimmedPath);
     final poseJsonPath = await _savePoseJsonForClip(
       clipId: clipId,
       videoPath: trimmedPath,
       event: event,
       clipStartAt: clipWindow.startAt,
       clipEndAt: clipWindow.endAt,
+      videoFps: videoFps,
     );
 
     await ref
@@ -1537,19 +2612,38 @@ class _CapturePageState extends ConsumerState<CapturePage>
           latitude: location?.latitude,
           longitude: location?.longitude,
           locationLabel: location?.label,
+          sessionId: _activeSessionId,
+          clipIndex: _sessionActive ? _sessionClipCount : null,
+          sessionStatus: _sessionActive ? CaptureSessionStatus.committed : null,
+          modelLabel: event.label,
+          modelConfidence: event.score,
           savedToGallery: false,
+          videoFps: videoFps,
         );
+    if (_sessionActive) {
+      setState(() => _sessionClipCount++);
+    }
+    await _handleSavedDualCameraClip(
+      clipId: clipId,
+      videoPath: trimmedPath,
+      event: event,
+      durationMs: clipDurationMs,
+      thumbnailPath: thumbnailPath,
+      poseJsonPath: poseJsonPath,
+      videoFps: videoFps,
+    );
 
     final savedToGallery = await _maybeSaveToGallery(trimmedPath);
     if (savedToGallery) {
       ref
           .read(captureControllerProvider.notifier)
-          .setLastMessage('Saved to local history and Photos.');
+          .setLastMessage(AppL10n.current.savedToHistoryAndPhotos);
     }
 
     if (trimmedPath != rawPath) {
       await _safeDeleteFile(rawPath);
     }
+    _pendingClipIdOverride = null;
     _isFinalizingBufferedClip = false;
 
     if (mounted) {
@@ -1585,7 +2679,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   Future<bool> _maybeSaveToGallery(String videoPath) async {
-    final settings = ref.read(settingsControllerProvider).valueOrNull;
+    final settings = ref.read(settingsControllerProvider).value;
     if (settings == null || !settings.autoSaveToGallery) {
       return false;
     }
@@ -1599,7 +2693,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
         }
       }
 
-      await Gal.putVideo(videoPath, album: AppConstants.swingCaptureAlbum);
+      await Gal.putVideo(videoPath, album: AppConstants.motionCaptureAlbum);
       return true;
     } catch (_) {
       return false;
@@ -1636,7 +2730,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
   }
 
   Future<void> _switchCamera() async {
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       if (_isOpeningCamera) {
         return;
       }
@@ -1644,7 +2738,10 @@ class _CapturePageState extends ConsumerState<CapturePage>
         final response = await _capturePlatformChannel.switchCamera();
         final lensDirection = response?['lensDirection'] as String?;
         if (lensDirection != null && mounted) {
-          setState(() => _nativeLensDirection = lensDirection);
+          setState(() {
+            _nativeLensDirection = lensDirection;
+            _nativeHighSpeedUnavailable = false;
+          });
         }
       } on MissingPluginException {
         // Ignore on older builds.
@@ -1700,7 +2797,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     }
 
     final targetPath =
-        '${clipsDirectory.path}/${prefix}_${DateTime.now().millisecondsSinceEpoch}.mp4';
+        '${clipsDirectory.path}/${prefix}_${_readableClipTimestamp()}.mp4';
     final sourceFile = File(sourcePath);
 
     try {
@@ -1718,7 +2815,50 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (!await clipsDirectory.exists()) {
       await clipsDirectory.create(recursive: true);
     }
-    return '${clipsDirectory.path}/swing_$clipId.mp4';
+    return '${clipsDirectory.path}/swing_${_readableClipTimestamp(clipId)}.mp4';
+  }
+
+  Future<String> _buildDualCameraMkvPath(String clipId) async {
+    final directory = await getApplicationDocumentsDirectory();
+    final clipsDirectory = Directory('${directory.path}/clips');
+    if (!await clipsDirectory.exists()) {
+      await clipsDirectory.create(recursive: true);
+    }
+    return '${clipsDirectory.path}/dual_swing_${_readableClipTimestamp(clipId)}.mkv';
+  }
+
+  String _readableClipTimestamp([String? clipId]) {
+    return Formatters.formatFileTimestamp(
+      _timestampDateTimeFromClipId(clipId) ?? DateTime.now(),
+    );
+  }
+
+  DateTime? _timestampDateTimeFromClipId(String? clipId) {
+    if (clipId == null || clipId.isEmpty) {
+      return null;
+    }
+    final timestamp = int.tryParse(clipId);
+    if (timestamp == null || timestamp <= 0) {
+      return null;
+    }
+    if (timestamp >= 100000000000000) {
+      return DateTime.fromMicrosecondsSinceEpoch(timestamp);
+    }
+    if (timestamp >= 100000000000) {
+      return DateTime.fromMillisecondsSinceEpoch(timestamp);
+    }
+    return null;
+  }
+
+  Future<Directory> _dualCameraIncomingClipDirectory() async {
+    final directory = await getApplicationDocumentsDirectory();
+    final incomingDirectory = Directory(
+      '${directory.path}/clips/dual_incoming',
+    );
+    if (!await incomingDirectory.exists()) {
+      await incomingDirectory.create(recursive: true);
+    }
+    return incomingDirectory;
   }
 
   Future<void> _safeDeleteFile(String path) async {
@@ -1734,9 +2874,12 @@ class _CapturePageState extends ConsumerState<CapturePage>
     required int preRollMs,
     required int postRollMs,
   }) {
-    final clipStartMs = (triggerMs - preRollMs).clamp(0, totalDurationMs);
-    final clipEndMs = (triggerMs + postRollMs).clamp(0, totalDurationMs);
-    return (clipEndMs - clipStartMs).clamp(0, totalDurationMs);
+    return rollingClipDurationMs(
+      totalDurationMs: totalDurationMs,
+      triggerMs: triggerMs,
+      preRollMs: preRollMs,
+      postRollMs: postRollMs,
+    );
   }
 
   Future<void> _forwardPoseFrame(PoseFrame? frame) async {
@@ -1775,6 +2918,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     required ActionEvent event,
     required DateTime clipStartAt,
     required DateTime clipEndAt,
+    double? videoFps,
   }) async {
     final clipFrames = _poseFramesForWindow(clipStartAt, clipEndAt);
     final outputPath = _buildPoseJsonPath(videoPath);
@@ -1783,14 +2927,20 @@ class _CapturePageState extends ConsumerState<CapturePage>
         outputPath: outputPath,
         clipId: clipId,
         videoPath: videoPath,
-        capturePipeline: _useNativeAndroidPipeline
-            ? 'native_android_buffer'
-            : 'flutter_camera_buffer',
+        capturePipeline: !_useNativeCapturePipeline
+            ? 'flutter_camera_buffer'
+            : (Platform.isIOS ? 'native_ios_buffer' : 'native_android_buffer'),
         cameraFacing: _cameraFacingLabel(),
         clipStartAt: clipStartAt,
         clipEndAt: clipEndAt,
         event: event,
         frames: clipFrames,
+        sessionId: _activeSessionId,
+        clipIndex: _sessionActive ? _sessionClipCount : null,
+        reviewState: CaptureReviewState.unreviewed.name,
+        modelLabel: event.label,
+        modelConfidence: event.score,
+        videoFps: videoFps,
       );
     } catch (_) {
       return null;
@@ -1812,16 +2962,20 @@ class _CapturePageState extends ConsumerState<CapturePage>
     required int preRollMs,
     required int postRollMs,
   }) {
-    final clipStartMs = (triggerMs - preRollMs).clamp(0, totalDurationMs);
-    final clipEndMs = (triggerMs + postRollMs).clamp(0, totalDurationMs);
+    final bounds = rollingClipBoundsMs(
+      totalDurationMs: totalDurationMs,
+      triggerMs: triggerMs,
+      preRollMs: preRollMs,
+      postRollMs: postRollMs,
+    );
     return (
-      startAt: bufferStartedAt.add(Duration(milliseconds: clipStartMs)),
-      endAt: bufferStartedAt.add(Duration(milliseconds: clipEndMs)),
+      startAt: bufferStartedAt.add(Duration(milliseconds: bounds.clipStartMs)),
+      endAt: bufferStartedAt.add(Duration(milliseconds: bounds.clipEndMs)),
     );
   }
 
   String _cameraFacingLabel() {
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       return _nativeLensDirection;
     }
     final controller = _cameraController;
@@ -1835,139 +2989,206 @@ class _CapturePageState extends ConsumerState<CapturePage>
     };
   }
 
-  Future<void> _showOptionsSheet() async {
+  Future<void> _showDualCameraLinkModal() async {
+    var modalSettings = _settingsOrDefaults();
     await showModalBottomSheet<void>(
       context: context,
       backgroundColor: const Color(0xFF0D1B22),
       showDragHandle: true,
+      isScrollControlled: true,
       builder: (context) {
+        final l10n = AppLocalizations.of(context);
         return StatefulBuilder(
           builder: (context, setModalState) {
-            final hasActiveCamera =
-                _selectedCameraIndex >= 0 &&
-                _selectedCameraIndex < _cameras.length;
-            final currentLens = _lensLabelForUi();
-            final resolutionSubtitle = _useNativeAndroidPipeline
-                ? 'CameraX HD (native)'
-                : _resolutionLabel(_resolutionPreset);
+            return StreamBuilder<DualCameraSyncState>(
+              stream: _dualCameraSyncService.states,
+              initialData: _dualCameraSyncService.state,
+              builder: (context, snapshot) {
+                final syncState = snapshot.data ?? _dualCameraSyncService.state;
+                final peerFps = _peerRecordingMaxFps(
+                  modalSettings.dualCameraRole,
+                );
+                final sharedMode = recommendedSharedVideoFpsMode(
+                  localMaxFps: _localRecordingMaxFps(modalSettings),
+                  peerMaxFps: peerFps,
+                );
+                final expectedPeerRole = switch (modalSettings.dualCameraRole) {
+                  DualCameraRole.detector => DualCameraRole.recorder,
+                  DualCameraRole.recorder => DualCameraRole.detector,
+                  DualCameraRole.disabled => null,
+                };
+                final matchingPeers = expectedPeerRole == null
+                    ? const <DualCameraPeer>[]
+                    : syncState.peers
+                          .where((peer) => peer.role == expectedPeerRole)
+                          .toList(growable: false);
+                final paired = matchingPeers.isNotEmpty;
+                final sharedFpsText = paired
+                    ? 'Both phones will record at ${sharedMode.nominalTargetFps}fps.'
+                    : l10n.waitingForSecondPhone;
+                final transportText =
+                    modalSettings.dualCameraTransportMode.summary;
 
-            return SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Capture Settings',
-                      style: Theme.of(context).textTheme.titleLarge,
+                return SafeArea(
+                  child: SingleChildScrollView(
+                    padding: EdgeInsets.fromLTRB(
+                      20,
+                      8,
+                      20,
+                      24 + MediaQuery.viewInsetsOf(context).bottom,
                     ),
-                    const SizedBox(height: 6),
-                    Text(
-                      '$currentLens • $resolutionSubtitle',
-                      style: Theme.of(
-                        context,
-                      ).textTheme.bodyMedium?.copyWith(color: Colors.white70),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Resolution',
-                      style: Theme.of(context).textTheme.titleSmall,
-                    ),
-                    const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        for (final preset in const [
-                          ResolutionPreset.medium,
-                          ResolutionPreset.high,
-                          ResolutionPreset.veryHigh,
-                        ])
-                          ChoiceChip(
-                            label: Text(_resolutionLabel(preset)),
-                            selected: _resolutionPreset == preset,
-                            onSelected:
-                                hasActiveCamera &&
-                                    !_isOpeningCamera &&
-                                    !_useNativeAndroidPipeline
-                                ? (selected) async {
-                                    if (!selected ||
-                                        _resolutionPreset == preset) {
-                                      return;
-                                    }
-                                    setModalState(
-                                      () => _resolutionPreset = preset,
-                                    );
-                                    setState(() => _resolutionPreset = preset);
-                                    await _openSelectedCamera();
-                                  }
-                                : null,
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 20),
-                    Text(
-                      'Flash',
-                      style: Theme.of(context).textTheme.titleSmall,
-                    ),
-                    const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final mode in const [
-                          FlashMode.off,
-                          FlashMode.auto,
-                          FlashMode.always,
-                          FlashMode.torch,
-                        ])
-                          ChoiceChip(
-                            label: Text(_flashModeLabel(mode)),
-                            selected: _flashMode == mode,
-                            onSelected: hasActiveCamera
-                                ? (selected) async {
-                                    if (!selected || _flashMode == mode) {
-                                      return;
-                                    }
-                                    setModalState(() => _flashMode = mode);
-                                    setState(() => _flashMode = mode);
-                                    if (_cameraController != null &&
-                                        _cameraController!
-                                            .value
-                                            .isInitialized) {
-                                      await _cameraController!.setFlashMode(
-                                        mode,
-                                      );
-                                    }
-                                  }
-                                : null,
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 20),
-                    Container(
-                      width: double.infinity,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.04),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: ListTile(
-                        leading: const Icon(Icons.settings_outlined),
-                        title: const Text('Open full settings'),
-                        subtitle: const Text(
-                          'Adjust model version, pre-roll, post-roll, and debug overlay.',
+                        Row(
+                          children: [
+                            const Icon(Icons.link, color: Colors.cyanAccent),
+                            const SizedBox(width: 10),
+                            Text(
+                              l10n.linkPhonesTitle,
+                              style: Theme.of(context).textTheme.titleLarge,
+                            ),
+                          ],
                         ),
-                        onTap: () {
-                          Navigator.of(context).pop();
-                          ref.read(appTabProvider.notifier).state = 2;
-                        },
-                      ),
+                        const SizedBox(height: 8),
+                        Text(
+                          modalSettings.dualCameraTransportMode ==
+                                  DualCameraTransportMode.wifi
+                              ? l10n.linkPhonesWifiInstructions
+                              : l10n.linkPhonesBluetoothInstructions,
+                          style: Theme.of(context).textTheme.bodyMedium
+                              ?.copyWith(color: Colors.white70),
+                        ),
+                        const SizedBox(height: 18),
+                        SegmentedButton<DualCameraRole>(
+                          segments: [
+                            ButtonSegment<DualCameraRole>(
+                              value: DualCameraRole.detector,
+                              icon: const Icon(Icons.center_focus_strong),
+                              label: Text(l10n.roleDetect),
+                            ),
+                            ButtonSegment<DualCameraRole>(
+                              value: DualCameraRole.recorder,
+                              icon: const Icon(Icons.fiber_manual_record),
+                              label: Text(l10n.roleRecord),
+                            ),
+                          ],
+                          selected: {
+                            modalSettings.dualCameraRole ==
+                                    DualCameraRole.recorder
+                                ? DualCameraRole.recorder
+                                : DualCameraRole.detector,
+                          },
+                          onSelectionChanged: (selection) {
+                            final next = modalSettings.copyWith(
+                              dualCameraRole: selection.first,
+                            );
+                            setModalState(() => modalSettings = next);
+                            unawaited(
+                              ref
+                                  .read(settingsControllerProvider.notifier)
+                                  .updateSettings(next),
+                            );
+                            unawaited(_applyDualCameraSettings(next));
+                          },
+                        ),
+                        const SizedBox(height: 18),
+                        SegmentedButton<DualCameraTransportMode>(
+                          segments: [
+                            ButtonSegment<DualCameraTransportMode>(
+                              value: DualCameraTransportMode.wifi,
+                              icon: const Icon(Icons.wifi),
+                              label: Text(l10n.transportWifi),
+                            ),
+                            ButtonSegment<DualCameraTransportMode>(
+                              value: DualCameraTransportMode.bluetoothControl,
+                              icon: const Icon(Icons.bluetooth),
+                              label: Text(l10n.transportBluetooth),
+                            ),
+                          ],
+                          selected: {modalSettings.dualCameraTransportMode},
+                          onSelectionChanged: (selection) {
+                            final next = modalSettings.copyWith(
+                              dualCameraTransportMode: selection.first,
+                            );
+                            setModalState(() => modalSettings = next);
+                            unawaited(
+                              ref
+                                  .read(settingsControllerProvider.notifier)
+                                  .updateSettings(next),
+                            );
+                            unawaited(_applyDualCameraSettings(next));
+                          },
+                        ),
+                        const SizedBox(height: 18),
+                        _LinkStatusRow(
+                          icon:
+                              modalSettings.dualCameraTransportMode ==
+                                  DualCameraTransportMode.wifi
+                              ? Icons.wifi
+                              : Icons.bluetooth,
+                          label: l10n.linkLabelConnection,
+                          value: transportText,
+                          color: Colors.cyanAccent,
+                        ),
+                        const SizedBox(height: 10),
+                        _LinkStatusRow(
+                          icon: Icons.phone_android,
+                          label: l10n.linkLabelThisPhone,
+                          value: _dualCameraRoleLabel(
+                            modalSettings.dualCameraRole,
+                            l10n,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        _LinkStatusRow(
+                          icon: paired ? Icons.check_circle : Icons.sync,
+                          label: l10n.linkLabelSync,
+                          value: paired ? l10n.paired : syncState.message,
+                          color: paired
+                              ? Colors.lightGreenAccent
+                              : Colors.orangeAccent,
+                        ),
+                        const SizedBox(height: 10),
+                        _LinkStatusRow(
+                          icon: Icons.speed,
+                          label: l10n.linkLabelFrameRate,
+                          value: sharedFpsText,
+                          color: Colors.cyanAccent,
+                        ),
+                        if (matchingPeers.isNotEmpty) ...[
+                          const SizedBox(height: 18),
+                          Text(
+                            l10n.pairedDeviceSection,
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                          const SizedBox(height: 8),
+                          for (final peer in matchingPeers)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: _LinkStatusRow(
+                                icon: Icons.smartphone,
+                                label: peer.deviceName,
+                                value:
+                                    '${_dualCameraRoleLabel(peer.role, l10n)} · ${_dualCameraTransportLabel(peer.transport, l10n)}'
+                                    '${peer.advertisedFps == null ? '' : ' · ${peer.advertisedFps}fps max'}',
+                              ),
+                            ),
+                        ],
+                        const SizedBox(height: 18),
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton(
+                            onPressed: () => Navigator.of(context).pop(),
+                            child: Text(l10n.done),
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
-              ),
+                  ),
+                );
+              },
             );
           },
         );
@@ -1977,14 +3198,60 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     final state = ref.watch(captureControllerProvider);
-    final detection = state.detectionState;
+    final settingsValue = ref.watch(settingsControllerProvider).value;
+    final effectiveSettings = settingsValue ?? CaptureSettings.defaults();
+    final showCaptureDot =
+        state.isRecording &&
+        (_pendingSwingEvent != null ||
+            _isFinalizingBufferedClip ||
+            state.detectionState.stage == DetectionStage.swingDetected ||
+            state.detectionState.stage == DetectionStage.saving);
+    if (settingsValue != null) {
+      _queueApplyDualCameraSettings(settingsValue);
+    }
     ref.listen<CaptureSessionState>(captureControllerProvider, (
       previous,
       next,
     ) {
       _handleCaptureStateTransition(previous, next);
     });
+    ref.listen<AsyncValue<CaptureSettings>>(settingsControllerProvider, (
+      previous,
+      next,
+    ) {
+      final prev = previous?.value;
+      final curr = next.value;
+      if (prev == null || curr == null) {
+        return;
+      }
+      if (_room.active && (curr.dualCameraRole.isActive || curr.rtmpEnabled)) {
+        unawaited(_room.stop());
+      }
+      if (prev.dualCameraRole != curr.dualCameraRole ||
+          prev.dualCameraTransportMode != curr.dualCameraTransportMode) {
+        unawaited(_applyDualCameraSettings(curr));
+      }
+      if (prev.videoFpsMode == curr.videoFpsMode) {
+        return;
+      }
+      if (_useNativeCapturePipeline && _nativeHighSpeedUnavailable && mounted) {
+        setState(() => _nativeHighSpeedUnavailable = false);
+      }
+      if (_useNativeCapturePipeline) {
+        final recording = ref.read(captureControllerProvider).isRecording;
+        if (recording) {
+          unawaited(() async {
+            await _stopNativeRollingBuffer();
+            await _ensureNativeRollingBufferArmed();
+          }());
+        }
+      } else if (_cameraController != null && !_useNativeCapturePipeline) {
+        unawaited(_openSelectedCamera());
+      }
+    });
+
     ref.listen<int>(appTabProvider, (previous, next) {
       if (Platform.isAndroid) {
         unawaited(
@@ -2019,59 +3286,55 @@ class _CapturePageState extends ConsumerState<CapturePage>
           child: Stack(
             fit: StackFit.expand,
             children: [
-              _buildPreview(state),
+              _buildPreview(state, l10n),
               if (_isOpeningCamera && _isCameraReady)
                 const _PreviewLoadingOverlay(),
-              _StatusBadge(stage: detection.stage),
               Positioned(
                 top: 16,
                 right: 16,
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (_useNativeAndroidPipeline || _cameras.length > 1)
+                    if (Platform.isAndroid)
+                      IconButton.filledTonal(
+                        onPressed: _showRoom,
+                        tooltip: '多机位练习场',
+                        icon: Icon(_room.active ? Icons.cast_connected : Icons.cast),
+                      ),
+                    if (_useNativeCapturePipeline || _cameras.length > 1)
                       Padding(
                         padding: const EdgeInsets.only(right: 8),
                         child: IconButton.filledTonal(
                           onPressed: _isOpeningCamera ? null : _switchCamera,
-                          tooltip: 'Switch camera',
+                          tooltip: l10n.tooltipSwitchCamera,
                           icon: const Icon(Icons.cameraswitch),
                         ),
                       ),
-                    IconButton.filledTonal(
-                      tooltip: 'Capture settings',
-                      onPressed: _showOptionsSheet,
-                      icon: const Icon(Icons.settings_outlined),
-                    ),
+                    if (settingsValue?.dualCameraRole.isActive ?? false)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: IconButton.filledTonal(
+                          onPressed: _showDualCameraLinkModal,
+                          tooltip: l10n.tooltipLinkPhones,
+                          icon: const Icon(Icons.link),
+                        ),
+                      ),
                   ],
                 ),
               ),
               if (state.isRecording)
                 const Positioned(
                   top: 16,
-                  right: 128,
+                  left: 16,
                   child: _RecordingIndicator(),
-                ),
-              if (_zoomSupported)
-                Positioned(
-                  left: 6,
-                  top: 88,
-                  bottom: 88,
-                  width: 52,
-                  child: _PreviewZoomRail(
-                    min: _minZoom!,
-                    max: _maxZoom!,
-                    zoom: _zoom!,
-                    onZoom: _applyZoom,
-                  ),
                 ),
               Positioned(
                 left: 16,
-                right: 112,
+                right: 108,
                 bottom: 16,
-                child: _StatusPanel(
-                  detection: detection,
-                  message: state.lastMessage,
+                child: _VideoFpsReadout(
+                  label: _videoFpsLabel(effectiveSettings),
+                  detail: _videoFpsDetail(effectiveSettings),
                 ),
               ),
               Positioned(
@@ -2079,11 +3342,40 @@ class _CapturePageState extends ConsumerState<CapturePage>
                 bottom: 16,
                 child: _CaptureControlsOverlay(
                   isRecording: state.isRecording,
+                  sessionActive: _sessionActive,
                   hasCameraPermission: state.hasCameraPermission,
                   onToggleRecording: _toggleRecording,
                   onCaptureSwing: _triggerSwingEvent,
+                  onToggleSession: _sessionActive
+                      ? _finishDatasetSession
+                      : _startDatasetSession,
                 ),
               ),
+              if (Platform.isAndroid && _lastBufferSegmentRecording == true)
+                Positioned(
+                  top: 72, left: 12, right: 12,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: FilledButton.tonalIcon(
+                      onPressed: _chooseWindow,
+                      icon: Icon(_windowActive ? Icons.zoom_out_map : Icons.crop_free),
+                      label: Text(_windowActive
+                          ? '$_framing · 全景'
+                          : (_framing.isEmpty ? '选区 / 跟随' : '$_framing · 重选')),
+                    ),
+                  ),
+                ),
+              if (_choosingWindow)
+                SubjectWindowPicker(
+                  cancel: () => setState(() => _choosingWindow = false),
+                  select: _setWindow,
+                ),
+              if (showCaptureDot)
+                const Positioned(
+                  left: 16,
+                  bottom: 76,
+                  child: _CaptureActiveDot(),
+                ),
             ],
           ),
         ),
@@ -2091,21 +3383,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
     );
   }
 
-  String _lensLabelForUi() {
-    if (_useNativeAndroidPipeline) {
-      if (!_nativePreviewReady) {
-        return 'Camera loading';
-      }
-      return _nativeLensDirection == 'front' ? 'Front camera' : 'Back camera';
-    }
-    if (_selectedCameraIndex >= 0 && _selectedCameraIndex < _cameras.length) {
-      return _lensLabel(_cameras[_selectedCameraIndex]);
-    }
-    return 'Camera loading';
-  }
-
-  Widget _buildPreview(CaptureSessionState state) {
-    if (_useNativeAndroidPipeline) {
+  Widget _buildPreview(CaptureSessionState state, AppLocalizations l10n) {
+    if (_useNativeCapturePipeline) {
       return _buildNativePreview(state);
     }
 
@@ -2122,9 +3401,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
 
     final controller = _cameraController;
     if (controller == null || !controller.value.isInitialized) {
-      return const _CameraPreviewPlaceholder(
-        message: 'Camera is not initialized yet.',
-      );
+      return _CameraPreviewPlaceholder(message: l10n.cameraNotInitialized);
     }
 
     Widget? overlay;
@@ -2158,7 +3435,7 @@ class _CapturePageState extends ConsumerState<CapturePage>
     if (!state.detectionState.showDebugOverlay || !state.hasCameraPermission) {
       return false;
     }
-    if (_useNativeAndroidPipeline) {
+    if (_useNativeCapturePipeline) {
       return _nativePreviewReady;
     }
     final c = _cameraController;
@@ -2194,11 +3471,8 @@ class _CapturePageState extends ConsumerState<CapturePage>
     final stack = Stack(
       fit: StackFit.expand,
       children: [
-        const ColoredBox(
-          color: Colors.black,
-          child: AndroidNativeCameraPreview(),
-        ),
-        if (overlay != null) overlay,
+        const ColoredBox(color: Colors.black, child: NativeCameraPreview()),
+        ?overlay,
         if (showLoadingOverlay)
           const ColoredBox(
             color: Color(0xFF10212A),
@@ -2238,75 +3512,12 @@ class _LiveCameraPreview extends StatelessWidget {
   }
 }
 
-class _PreviewZoomRail extends StatelessWidget {
-  const _PreviewZoomRail({
-    required this.min,
-    required this.max,
-    required this.zoom,
-    required this.onZoom,
-  });
-
-  final double min;
-  final double max;
-  final double zoom;
-  final Future<void> Function(double) onZoom;
-
-  @override
-  Widget build(BuildContext context) {
-    final span = (max - min).clamp(0.001, double.infinity);
-    final step = (span * 0.06).clamp(0.01, 1.0);
-
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.42),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white24),
-      ),
-      child: Column(
-        children: [
-          IconButton(
-            tooltip: 'Zoom in',
-            onPressed: () => unawaited(onZoom((zoom + step).clamp(min, max))),
-            icon: const Icon(Icons.add, color: Colors.white),
-          ),
-          Expanded(
-            child: RotatedBox(
-              quarterTurns: 3,
-              child: SliderTheme(
-                data: SliderTheme.of(context).copyWith(
-                  trackHeight: 3,
-                  thumbShape: const RoundSliderThumbShape(
-                    enabledThumbRadius: 7,
-                  ),
-                  overlayShape: const RoundSliderOverlayShape(
-                    overlayRadius: 14,
-                  ),
-                ),
-                child: Slider(
-                  value: zoom.clamp(min, max),
-                  min: min,
-                  max: max,
-                  onChanged: (v) => unawaited(onZoom(v)),
-                ),
-              ),
-            ),
-          ),
-          IconButton(
-            tooltip: 'Zoom out',
-            onPressed: () => unawaited(onZoom((zoom - step).clamp(min, max))),
-            icon: const Icon(Icons.remove, color: Colors.white),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 class _PermissionView extends StatelessWidget {
   const _PermissionView();
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     return Container(
       decoration: const BoxDecoration(
         gradient: LinearGradient(
@@ -2328,12 +3539,12 @@ class _PermissionView extends StatelessWidget {
               ),
               const SizedBox(height: 12),
               Text(
-                'Camera permission is required',
+                l10n.cameraPermissionRequiredTitle,
                 style: Theme.of(context).textTheme.titleMedium,
               ),
               const SizedBox(height: 8),
-              const Text(
-                'Grant camera access to open live preview and start recording.',
+              Text(
+                l10n.cameraPermissionRequiredBody,
                 textAlign: TextAlign.center,
               ),
             ],
@@ -2402,19 +3613,20 @@ class _RecordingIndicator extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     return DecoratedBox(
       decoration: BoxDecoration(
         color: Colors.red.withValues(alpha: 0.95),
         borderRadius: BorderRadius.circular(999),
       ),
-      child: const Padding(
-        padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.fiber_manual_record, size: 14, color: Colors.white),
-            SizedBox(width: 4),
-            Text('BUFFER'),
+            const Icon(Icons.fiber_manual_record, size: 14, color: Colors.white),
+            const SizedBox(width: 4),
+            Text(l10n.recordingIndicatorBuffer),
           ],
         ),
       ),
@@ -2425,18 +3637,23 @@ class _RecordingIndicator extends StatelessWidget {
 class _CaptureControlsOverlay extends StatelessWidget {
   const _CaptureControlsOverlay({
     required this.isRecording,
+    required this.sessionActive,
     required this.hasCameraPermission,
     required this.onToggleRecording,
     required this.onCaptureSwing,
+    required this.onToggleSession,
   });
 
   final bool isRecording;
+  final bool sessionActive;
   final bool hasCameraPermission;
   final Future<void> Function() onToggleRecording;
   final Future<void> Function() onCaptureSwing;
+  final VoidCallback onToggleSession;
 
   @override
   Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
     return DecoratedBox(
       decoration: BoxDecoration(
         color: Colors.black.withValues(alpha: 0.42),
@@ -2452,7 +3669,9 @@ class _CaptureControlsOverlay extends StatelessWidget {
               onPressed: hasCameraPermission
                   ? () => unawaited(onToggleRecording())
                   : null,
-              tooltip: isRecording ? 'Stop buffer' : 'Start buffer',
+              tooltip: isRecording
+                  ? l10n.tooltipStopBuffer
+                  : l10n.tooltipStartBuffer,
               style: IconButton.styleFrom(
                 backgroundColor: isRecording
                     ? const Color(0xFFB91C1C)
@@ -2470,7 +3689,7 @@ class _CaptureControlsOverlay extends StatelessWidget {
               onPressed: hasCameraPermission
                   ? () => unawaited(onCaptureSwing())
                   : null,
-              tooltip: 'Capture swing',
+              tooltip: l10n.tooltipCaptureSwing,
               style: IconButton.styleFrom(
                 foregroundColor: Colors.white,
                 backgroundColor: const Color(0xFF1D4ED8).withValues(alpha: 0.9),
@@ -2478,6 +3697,24 @@ class _CaptureControlsOverlay extends StatelessWidget {
               ),
               icon: const Icon(Icons.sports_baseball, size: 26),
             ),
+            const SizedBox(height: 10),
+            IconButton.filledTonal(
+              onPressed: hasCameraPermission ? onToggleSession : null,
+              tooltip: sessionActive
+                  ? l10n.tooltipFinishDatasetSession
+                  : l10n.tooltipStartDatasetSession,
+              style: IconButton.styleFrom(
+                foregroundColor: Colors.white,
+                backgroundColor: sessionActive
+                    ? const Color(0xFF7C3AED).withValues(alpha: 0.9)
+                    : const Color(0xFF334155).withValues(alpha: 0.9),
+                minimumSize: const Size.square(56),
+              ),
+              icon: Icon(
+                sessionActive ? Icons.checklist_rtl : Icons.playlist_add,
+                size: 24,
+              ),
+            ),
           ],
         ),
       ),
@@ -2485,94 +3722,78 @@ class _CaptureControlsOverlay extends StatelessWidget {
   }
 }
 
-class _StatusBadge extends StatelessWidget {
-  const _StatusBadge({required this.stage});
+class _VideoFpsReadout extends StatelessWidget {
+  const _VideoFpsReadout({required this.label, required this.detail});
 
-  final DetectionStage stage;
+  final String label;
+  final String detail;
 
   @override
   Widget build(BuildContext context) {
-    final label = switch (stage) {
-      DetectionStage.idle => 'Idle',
-      DetectionStage.hitterDetected => 'Hitter detected',
-      DetectionStage.ready => 'Ready',
-      DetectionStage.swingDetected => 'Swing detected',
-      DetectionStage.saving => 'Saving',
-    };
-
-    return Positioned(
-      top: 16,
-      left: 16,
+    final textTheme = Theme.of(context).textTheme;
+    return Tooltip(
+      message: detail,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: Colors.white24),
+          color: Colors.black.withValues(alpha: 0.42),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: Colors.white12),
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          child: Text(label),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.max,
+            children: [
+              const Icon(Icons.speed, size: 16, color: Colors.cyanAccent),
+              const SizedBox(width: 8),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.labelMedium?.copyWith(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  detail,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: textTheme.labelSmall?.copyWith(color: Colors.white70),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-class _StatusPanel extends StatelessWidget {
-  const _StatusPanel({required this.detection, required this.message});
-
-  final DetectionState detection;
-  final String? message;
+class _CaptureActiveDot extends StatelessWidget {
+  const _CaptureActiveDot();
 
   @override
   Widget build(BuildContext context) {
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.5),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white12),
+        color: Colors.black.withValues(alpha: 0.42),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: Colors.white24),
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    detection.statusText ?? 'Idle',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    message ??
-                        'Use the right-side controls to keep the live buffer running and save the swing that matters.',
-                    style: Theme.of(
-                      context,
-                    ).textTheme.bodySmall?.copyWith(color: Colors.white70),
-                  ),
-                ],
-              ),
+      child: const Padding(
+        padding: EdgeInsets.all(7),
+        child: SizedBox(
+          width: 12,
+          height: 12,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: Color(0xFFEF4444),
+              shape: BoxShape.circle,
             ),
-            const SizedBox(width: 12),
-            Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(
-                  'Hitter ${(detection.hitterConfidence ?? 0).toStringAsFixed(2)}',
-                ),
-                Text(
-                  detection.isBuffering ? 'Buffering on' : 'Buffering off',
-                  style: Theme.of(
-                    context,
-                  ).textTheme.bodySmall?.copyWith(color: Colors.white70),
-                ),
-              ],
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -2735,22 +3956,107 @@ class _PosePainter extends CustomPainter {
   }
 }
 
-String _lensLabel(CameraDescription camera) {
-  return switch (camera.lensDirection) {
-    CameraLensDirection.front => 'Front Camera',
-    CameraLensDirection.back => 'Back Camera',
-    CameraLensDirection.external => 'External Camera',
+class _LocalDualCameraClip {
+  const _LocalDualCameraClip({
+    required this.swingId,
+    required this.videoPath,
+    required this.event,
+    required this.durationMs,
+    required this.thumbnailPath,
+    this.poseJsonPath,
+    this.videoFps,
+  });
+
+  final String swingId;
+  final String videoPath;
+  final ActionEvent event;
+  final int durationMs;
+  final String thumbnailPath;
+  final String? poseJsonPath;
+  final double? videoFps;
+}
+
+class _PendingDualCameraClipUpload {
+  const _PendingDualCameraClipUpload({
+    required this.swingId,
+    required this.filePath,
+    required this.preRollMs,
+    required this.postRollMs,
+    required this.durationMs,
+  });
+
+  final String swingId;
+  final String filePath;
+  final int preRollMs;
+  final int postRollMs;
+  final int durationMs;
+}
+
+class _LinkStatusRow extends StatelessWidget {
+  const _LinkStatusRow({
+    required this.icon,
+    required this.label,
+    required this.value,
+    this.color,
+  });
+
+  final IconData icon;
+  final String label;
+  final String value;
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.05),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          children: [
+            Icon(icon, color: color ?? Colors.white70, size: 20),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    label,
+                    style: Theme.of(
+                      context,
+                    ).textTheme.bodySmall?.copyWith(color: Colors.white60),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(value),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+String _dualCameraRoleLabel(DualCameraRole role, AppLocalizations l10n) {
+  return switch (role) {
+    DualCameraRole.disabled => l10n.dualCameraRoleSinglePhone,
+    DualCameraRole.detector => l10n.dualCameraRoleDetectorPhone,
+    DualCameraRole.recorder => l10n.dualCameraRoleRecorderPhone,
   };
 }
 
-String _resolutionLabel(ResolutionPreset preset) {
-  return switch (preset) {
-    ResolutionPreset.low => 'Low',
-    ResolutionPreset.medium => 'Medium',
-    ResolutionPreset.high => 'High',
-    ResolutionPreset.veryHigh => 'Very High',
-    ResolutionPreset.ultraHigh => 'Ultra High',
-    ResolutionPreset.max => 'Max',
+String _dualCameraTransportLabel(
+  DualCameraTransportMode transport,
+  AppLocalizations l10n,
+) {
+  return switch (transport) {
+    DualCameraTransportMode.wifi => l10n.transportWifi,
+    DualCameraTransportMode.bluetoothControl => l10n.transportBluetooth,
   };
 }
 
@@ -2767,13 +4073,4 @@ double _previewAspectRatio(BuildContext context, CameraController controller) {
     return 1 / ratio;
   }
   return ratio;
-}
-
-String _flashModeLabel(FlashMode mode) {
-  return switch (mode) {
-    FlashMode.off => 'Off',
-    FlashMode.auto => 'Auto',
-    FlashMode.always => 'Always',
-    FlashMode.torch => 'Torch',
-  };
 }
