@@ -1,6 +1,6 @@
 # Swing RGB 基准复现
 
-此基准只处理合成 RGB 帧和离线训练得到的线性分类器。它不打开相机，也不测量真实摄像头采集帧率。`bench_swing_gpu` 将 CPU 与 GLES compute 的特征及 logit 对照，并计时上传、计算、同步和读回；`bench_swing_resize` 计时合成 YUV420P 到 RGB 的缩放转换。
+此基准只处理合成帧和离线训练得到的线性分类器。它不打开相机，也不测量真实摄像头采集帧率。`bench_swing_gpu` 将 CPU 与 GLES compute 的特征及 logit 对照；`bench_swing_resize` 计时合成 YUV420P 到 RGB 的缩放转换；`bench_swing_pipeline` 测量完整 12 帧合成 YUV 到 RGB、特征和 logit 路径；`bench_swing_rolling` 测量初始窗口后按滚动窗口追加处理的 CPU 路径。两者都使用合成输入，不代表相机零拷贝。
 
 ## 1. 生成输入
 
@@ -18,6 +18,8 @@
 $ndk = "D:\Android\Sdk\ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android29-clang++.cmd"
 & $ndk -O3 -static-libstdc++ scripts\bench_swing_gpu.cpp -o artifacts\comparison\bench_swing_gpu -lEGL -lGLESv3
 & $ndk -O3 -static-libstdc++ scripts\bench_swing_resize.cpp -o artifacts\comparison\bench_swing_resize
+& $ndk -O3 -static-libstdc++ scripts\bench_swing_pipeline.cpp -o artifacts\comparison\bench_swing_pipeline -lEGL -lGLESv3
+& $ndk -O3 -static-libstdc++ scripts\bench_swing_rolling.cpp -o artifacts\comparison\bench_swing_rolling
 ```
 
 ## 3. 推送并在设备运行
@@ -30,10 +32,14 @@ $serial = "RZCY622LRFY"
 adb -s $serial shell "mkdir -p $remote"
 adb -s $serial push artifacts\comparison\bench_swing_gpu "$remote/bench_swing_gpu"
 adb -s $serial push artifacts\comparison\bench_swing_resize "$remote/bench_swing_resize"
+adb -s $serial push artifacts\comparison\bench_swing_pipeline "$remote/bench_swing_pipeline"
+adb -s $serial push artifacts\comparison\bench_swing_rolling "$remote/bench_swing_rolling"
 adb -s $serial push artifacts\comparison\bench-input.bin "$remote/bench-input.bin"
-adb -s $serial shell "chmod 755 $remote/bench_swing_gpu $remote/bench_swing_resize"
+adb -s $serial shell "chmod 755 $remote/bench_swing_gpu $remote/bench_swing_resize $remote/bench_swing_pipeline $remote/bench_swing_rolling"
 adb -s $serial shell "$remote/bench_swing_gpu $remote/bench-input.bin"
 adb -s $serial shell "$remote/bench_swing_resize"
+adb -s $serial shell "$remote/bench_swing_pipeline $remote/bench-input.bin"
+adb -s $serial shell "$remote/bench_swing_rolling $remote/bench-input.bin"
 ```
 
 GPU 程序必须接收输入文件名参数。保存终端输出以记录设备 renderer、CPU/GPU logit 差值和本机测得的耗时。耗时只代表该设备、该驱动和该合成工作负载，不能当作真实视频处理 FPS 或摄像头帧率保证。
